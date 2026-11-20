@@ -186,7 +186,7 @@ $(BUILD_CONFIG): FORCE
 	@rm -f $@.tmp
 
 # ---------------------------------------------------------------------------- targets --
-.PHONY: all test test-all bench portable debug asan ubsan format clean install help \
+.PHONY: all test test-all bench portable i7-10700k debug asan ubsan format clean install help \
         tok cfg ops cache st oracle weights-test
 
 all: $(CLI_BIN)
@@ -557,6 +557,12 @@ cfg: $(BIN)/test_cfg
 ## bench: kernel microbenchmarks, no weights required
 bench: $(BIN)/bench_kernels
 	./$(BIN)/bench_kernels
+
+## i7-10700k: Comet Lake = the Skylake ISA (AVX2, FMA, F16C, BMI2; no AVX-512, no VNNI).
+##   Builds the exact instruction set of that CPU, so a binary built on a newer host
+##   (AVX-512) cannot SIGILL on it. On the 10700K itself, plain `make` is equivalent.
+i7-10700k:
+	$(MAKE) ARCH="-march=skylake -mtune=skylake" all
 
 ## portable: drop the -march/-mcpu=native tuning, for a distributable binary
 # On x86-64 that means a generic AVX2 + FMA baseline. On arm64 there is no equivalent

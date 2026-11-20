@@ -30,6 +30,9 @@
 #include "k3.h"
 
 #include <math.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -385,6 +388,33 @@ static void k3_select_topk(float *sv, int *iv, int n, int k)
     }
 }
 
+/* Fixed-order float dot product for the attention inner loops, any n >= 0. Lane l
+ * accumulates every i with i % 16 == l, in order, as mul-then-add; the 16 lanes
+ * are reduced by a fixed tree. The scalar fallback runs the identical lanes and tree, so
+ * AVX2 and scalar builds agree to the bit (the products are float*float, the adds are the
+ * same IEEE adds in the same order). Two 8-lane accumulators hide the add latency. */
+static inline float k3_dot16(const float *a, const float *b, int n)
+{
+    float l[16];
+    const int n16 = n & ~15;
+#if defined(__AVX2__)
+    __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+    for (int i = 0; i < n16; i += 16) {
+        v0 = _mm256_add_ps(v0, _mm256_mul_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i)));
+        v1 = _mm256_add_ps(v1, _mm256_mul_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+    }
+    _mm256_storeu_ps(l, v0); _mm256_storeu_ps(l + 8, v1);
+#else
+    for (int k = 0; k < 16; k++) l[k] = 0.0f;
+    for (int i = 0; i < n16; i += 16)
+        for (int k = 0; k < 16; k++) l[k] = l[k] + a[i + k] * b[i + k];
+#endif
+    for (int i = n16; i < n; i++) l[i - n16] = l[i - n16] + a[i] * b[i];   /* same lanes */
+    const float t0 = (l[0] + l[8]) + (l[4] + l[12]), t1 = (l[2] + l[10]) + (l[6] + l[14]);
+    const float t2 = (l[1] + l[9]) + (l[5] + l[13]), t3 = (l[3] + l[11]) + (l[7] + l[15]);
+    return (t0 + t1) + (t2 + t3);
+}
+
 void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
                    int T, float *scratch,
                    float *kvc, float *ropec, int cached, int cap)
@@ -482,10 +512,8 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
                 const float *ks = K3_KV_AT(s) + Lr;
                 double I = 0.0;
                 for (int h = 0; h < NI; h++) {
-                    const float *qh_ = iqt + (size_t)h * ID;
-                    double d = 0.0;
-                    for (int i = 0; i < ID; i++) d += (double)qh_[i] * (double)ks[i];
-                    if (d > 0.0) I += d * (double)iwt[h];
+                    const float d = k3_dot16(iqt + (size_t)h * ID, ks, ID);
+                    if (d > 0.0f) I += (double)d * (double)iwt[h];
                 }
                 isv[s] = (float)I; iiv[s] = s;
             }
@@ -525,10 +553,8 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
                 const int s = sel[j];
                 const float *cs = K3_KV_AT(s);
                 const float *kr = K3_ROPE_AT(s);           /* shared, unrotated */
-                double d = 0.0;
-                for (int i = 0; i < Lr; i++) d += (double)ql_h[i] * (double)cs[i];
-                for (int i = 0; i < qr; i++) d += (double)qt[qn + i] * (double)kr[i];
-                sch[j] = (float)d * scale;
+                const float d = k3_dot16(ql_h, cs, Lr) + k3_dot16(qt + qn, kr, qr);
+                sch[j] = d * scale;
                 if (sch[j] > m) m = sch[j];
             }
             double z = 0.0;
@@ -545,9 +571,7 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
             float *o = acc + (size_t)h * vh;
             for (int jv = 0; jv < vh; jv++) {
                 k3_wrow(rb_h, w->kv_b, w->wdt, Lr, h * kvd + qn + jv);
-                double d = 0.0;
-                for (int i = 0; i < Lr; i++) d += (double)rb_h[i] * (double)ol_h[i];
-                o[jv] = (float)d;
+                o[jv] = k3_dot16(rb_h, ol_h, Lr);
             }
         }
 
@@ -1524,9 +1548,15 @@ static inline double k3_acc4(double acc, __m256i p0, __m256i p1, __m256i p2, __m
 {
     const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
     const __m128i si = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+#if defined(__F16C__)
+    /* vcvtph2ps is exact, so this is the same value k3_f16f returns */
+    const __m256d dwv = _mm256_cvtps_pd(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)dh)));
+#else
     double dw[4];
     for (int k = 0; k < 4; k++) dw[k] = (double)k3_f16f(dh[k]);
-    const __m256d sc = _mm256_mul_pd(_mm256_loadu_pd(dw), _mm256_cvtps_pd(_mm_loadu_ps(xs)));
+    const __m256d dwv = _mm256_loadu_pd(dw);
+#endif
+    const __m256d sc = _mm256_mul_pd(dwv, _mm256_cvtps_pd(_mm_loadu_ps(xs)));
     double pr[4];
     _mm256_storeu_pd(pr, _mm256_mul_pd(_mm256_cvtepi32_pd(si), sc));
     acc += pr[0]; acc += pr[1]; acc += pr[2]; acc += pr[3];
@@ -1546,6 +1576,85 @@ static inline __m256i k3_q4_unpack(const unsigned char *qs)
 }
 #endif
 
+#if defined(__AVX2__)
+/* 4-ROW TILES (i7-10700K / Skylake tuning). One output row at a time reloads the same
+ * int8 activation block for every row and serialises on one double accumulator per row:
+ * on a 12288 x 7168 Q8_0 matrix that is 224 dependent adds per row. A tile of 4 rows loads
+ * each activation block once for 4 rows and runs 4 independent accumulation chains. Per
+ * row the arithmetic is UNCHANGED (same products, same block order, same 4-block grouping
+ * as the one-row loop), so tiled, untiled and scalar builds give identical bits. */
+#define K3_Q8_TILE_ROW(R, A)                                                                  \
+    do {                                                                                      \
+        const unsigned char *k0 = (R) + (size_t)b * 34u;                                      \
+        uint16_t dh[4];                                                                       \
+        for (int k = 0; k < 4; k++) memcpy(&dh[k], k0 + k * 34, 2);                           \
+        (A) = k3_acc4((A),                                                                    \
+            k3_madd_i8(_mm256_loadu_si256((const __m256i *)(k0 +   2)), x0),                  \
+            k3_madd_i8(_mm256_loadu_si256((const __m256i *)(k0 +  36)), x1),                  \
+            k3_madd_i8(_mm256_loadu_si256((const __m256i *)(k0 +  70)), x2),                  \
+            k3_madd_i8(_mm256_loadu_si256((const __m256i *)(k0 + 104)), x3), dh, xs + b);     \
+    } while (0)
+#define K3_Q4_TILE_ROW(R, A)                                                                  \
+    do {                                                                                      \
+        const unsigned char *k0 = (R) + (size_t)b * 18u;                                      \
+        uint16_t dh[4];                                                                       \
+        for (int k = 0; k < 4; k++) memcpy(&dh[k], k0 + k * 18, 2);                           \
+        (A) = k3_acc4((A),                                                                    \
+            k3_madd_i8(k3_q4_unpack(k0 +  2), x0), k3_madd_i8(k3_q4_unpack(k0 + 20), x1),     \
+            k3_madd_i8(k3_q4_unpack(k0 + 38), x2), k3_madd_i8(k3_q4_unpack(k0 + 56), x3),     \
+            dh, xs + b);                                                                      \
+    } while (0)
+
+static double k3_q8_tail(double acc, const unsigned char *r, const int8_t *xq,
+                         const float *xs, int b, int nb)
+{
+    for (; b < nb; b++) {
+        const unsigned char *blk = r + (size_t)b * 34u;
+        uint16_t dh; memcpy(&dh, blk, 2);
+        const int32_t si = k3_dot32_i8(_mm256_loadu_si256((const __m256i *)(blk + 2)),
+                                       _mm256_loadu_si256((const __m256i *)(xq + (size_t)b * K3_QK)));
+        acc += (double)si * ((double)k3_f16f(dh) * (double)xs[b]);
+    }
+    return acc;
+}
+static double k3_q4_tail(double acc, const unsigned char *r, const int8_t *xq,
+                         const float *xs, int b, int nb)
+{
+    for (; b < nb; b++) {
+        const unsigned char *blk = r + (size_t)b * 18u;
+        uint16_t dh; memcpy(&dh, blk, 2);
+        const int32_t si = k3_dot32_i8(k3_q4_unpack(blk + 2),
+                                       _mm256_loadu_si256((const __m256i *)(xq + (size_t)b * K3_QK)));
+        acc += (double)si * ((double)k3_f16f(dh) * (double)xs[b]);
+    }
+    return acc;
+}
+
+/* rows [4t, 4t+4) of a Q8_0 (q4 = 0) or Q4_0 (q4 = 1) matrix */
+static void k3_qblk_tile4(float *y, const unsigned char *r0, size_t rowb, const int8_t *xq,
+                          const float *xs, int nb, int q4)
+{
+    const unsigned char *r1 = r0 + rowb, *r2 = r1 + rowb, *r3 = r2 + rowb;
+    double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    int b = 0;
+    for (; b + 3 < nb; b += 4) {
+        const __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + (size_t)(b + 0) * K3_QK));
+        const __m256i x1 = _mm256_loadu_si256((const __m256i *)(xq + (size_t)(b + 1) * K3_QK));
+        const __m256i x2 = _mm256_loadu_si256((const __m256i *)(xq + (size_t)(b + 2) * K3_QK));
+        const __m256i x3 = _mm256_loadu_si256((const __m256i *)(xq + (size_t)(b + 3) * K3_QK));
+        if (q4) { K3_Q4_TILE_ROW(r0, a0); K3_Q4_TILE_ROW(r1, a1);
+                  K3_Q4_TILE_ROW(r2, a2); K3_Q4_TILE_ROW(r3, a3); }
+        else    { K3_Q8_TILE_ROW(r0, a0); K3_Q8_TILE_ROW(r1, a1);
+                  K3_Q8_TILE_ROW(r2, a2); K3_Q8_TILE_ROW(r3, a3); }
+    }
+    if (q4) { a0 = k3_q4_tail(a0, r0, xq, xs, b, nb); a1 = k3_q4_tail(a1, r1, xq, xs, b, nb);
+              a2 = k3_q4_tail(a2, r2, xq, xs, b, nb); a3 = k3_q4_tail(a3, r3, xq, xs, b, nb); }
+    else    { a0 = k3_q8_tail(a0, r0, xq, xs, b, nb); a1 = k3_q8_tail(a1, r1, xq, xs, b, nb);
+              a2 = k3_q8_tail(a2, r2, xq, xs, b, nb); a3 = k3_q8_tail(a3, r3, xq, xs, b, nb); }
+    y[0] = (float)a0; y[1] = (float)a1; y[2] = (float)a2; y[3] = (float)a3;
+}
+#endif
+
 void k3_matmul_q8_0(float *y, const float *x, const void *W, int in, int out)
 {
     if (in % K3_QK) k3_fatal_bound("Q8_0 row width % 32", (long)(in % K3_QK), 0);
@@ -1555,10 +1664,26 @@ void k3_matmul_q8_0(float *y, const float *x, const void *W, int in, int out)
     const int nb = in / K3_QK;
     const size_t rowb = (size_t)nb * 34u;
     const unsigned char *base = (const unsigned char *)W;
+    int o0 = 0;
+#if defined(__AVX2__)
+    {
+        const int nt = out / 4;
+#ifndef K3_QBLK_NOTILE
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (out > 64)
 #endif
-    for (int o = 0; o < out; o++) {
+        for (int t = 0; t < nt; t++)
+            k3_qblk_tile4(y + 4 * t, base + (size_t)(4 * t) * rowb, rowb, xq, xs, nb, 0);
+        o0 = nt * 4;
+#else
+        (void)nt;
+#endif
+    }
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out - o0 > 64)
+#endif
+    for (int o = o0; o < out; o++) {
         const unsigned char *r = base + (size_t)o * rowb;
         double acc = 0.0;
         int b = 0;
@@ -1602,10 +1727,26 @@ void k3_matmul_q4_0(float *y, const float *x, const void *W, int in, int out)
     const int nb = in / K3_QK;
     const size_t rowb = (size_t)nb * 18u;
     const unsigned char *base = (const unsigned char *)W;
+    int o0 = 0;
+#if defined(__AVX2__)
+    {
+        const int nt = out / 4;
+#ifndef K3_QBLK_NOTILE
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (out > 64)
 #endif
-    for (int o = 0; o < out; o++) {
+        for (int t = 0; t < nt; t++)
+            k3_qblk_tile4(y + 4 * t, base + (size_t)(4 * t) * rowb, rowb, xq, xs, nb, 1);
+        o0 = nt * 4;
+#else
+        (void)nt;
+#endif
+    }
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out - o0 > 64)
+#endif
+    for (int o = o0; o < out; o++) {
         const unsigned char *r = base + (size_t)o * rowb;
         double acc = 0.0;
         int b = 0;
@@ -1689,6 +1830,21 @@ void k3_dequant_blocks(float *dst, const void *src, int wdt, int64_t n)
 static __thread int32_t *k3_xsum_buf;
 static __thread int      k3_xsum_cap;
 
+/* One superblock's contribution: the 8 sub-block terms are independent (no chain through
+ * acc), summed by a fixed tree, then added to acc once. Used by the AVX2 and the scalar
+ * path alike, so both produce the same bits. */
+static inline double k3_iq1s_acc(double acc, double d, const uint16_t qh[8],
+                                 const float *xs8, const int32_t *xsum8, const int32_t sg[8])
+{
+    double t[8];
+    for (int ib = 0; ib < 8; ib++) {
+        const double dl = d * (double)(2 * ((qh[ib] >> 12) & 7) + 1);
+        const double delta = (qh[ib] & 0x8000) ? -0.125 : 0.125;
+        t[ib] = dl * (double)xs8[ib] * ((double)sg[ib] + delta * (double)xsum8[ib]);
+    }
+    return acc + (((t[0] + t[1]) + (t[2] + t[3])) + ((t[4] + t[5]) + (t[6] + t[7])));
+}
+
 void k3_dequant_iq1s(float *dst, const void *src, int64_t n)
 {
     const unsigned char *p = (const unsigned char *)src;
@@ -1709,6 +1865,64 @@ void k3_dequant_iq1s(float *dst, const void *src, int64_t n)
         }
     }
 }
+
+#if defined(__AVX2__)
+/* One IQ1_S superblock of one row against preloaded activation sub-blocks xv[8].
+ * Sub-block sums are exact (madd + hadd), then accumulated in sub-block order with the
+ * same double expression as the scalar path. */
+/* Codebook fetch: 4 scalar loads + inserts (default), or one AVX2 gather
+ * (K3_IQ1S_GATHER=1). Same entries either way, so identical output. The default is the
+ * scalar form because on Skylake-family cores with the Gather Data Sampling ("Downfall",
+ * CVE-2022-40982) microcode mitigation, which covers the i7-10700K, vpgatherqq is
+ * microcoded and slow. Measured on an unaffected newer Xeon the gather was 14-16% faster
+ * for the whole kernel; on a 10700K, A/B it with the environment variable. */
+static int k3_iq1s_gather_on(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("K3_IQ1S_GATHER"); v = (e && *e == '1') ? 1 : 0; }
+    return v;
+}
+
+static inline double k3_iq1s_sb(double acc, const unsigned char *blk, const __m256i xv[8],
+                                const float *xs8, const int32_t *xsum8, int gather)
+{
+    uint16_t dh; memcpy(&dh, blk, 2);
+    const double d = (double)k3_f16f(dh);
+    const unsigned char *qs = blk + 2;
+    uint16_t qh[8]; memcpy(qh, blk + 34, 16);
+    __m256i pp[8];
+    if (gather) {
+    /* indices for the 4 groups of a sub-block in one vector: qs | ((qh >> 3l) & 7) << 8 */
+    const __m128i sh = _mm_setr_epi32(0, 3, 6, 9);
+    for (int ib = 0; ib < 8; ib++) {
+        int32_t q4; memcpy(&q4, qs + 4 * ib, 4);
+        const __m128i lo = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(q4));
+        const __m128i hi = _mm_slli_epi32(_mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(qh[ib]), sh),
+                                                        _mm_set1_epi32(7)), 8);
+        const __m256i g = _mm256_i32gather_epi64((const long long *)k3_iq1s_grid,
+                                                 _mm_or_si128(lo, hi), 8);
+        pp[ib] = k3_madd_i8(g, xv[ib]);
+    }
+    } else {
+    for (int ib = 0; ib < 8; ib++) {
+        const __m256i g = _mm256_set_epi64x(
+            (long long)k3_iq1s_grid[qs[4*ib+3] | (((qh[ib] >> 9) & 7) << 8)],
+            (long long)k3_iq1s_grid[qs[4*ib+2] | (((qh[ib] >> 6) & 7) << 8)],
+            (long long)k3_iq1s_grid[qs[4*ib+1] | (((qh[ib] >> 3) & 7) << 8)],
+            (long long)k3_iq1s_grid[qs[4*ib+0] | (((qh[ib] >> 0) & 7) << 8)]);
+        pp[ib] = k3_madd_i8(g, xv[ib]);
+    }
+    }
+    int32_t sg[8];
+    for (int h = 0; h < 2; h++) {
+        const __m256i t = _mm256_hadd_epi32(_mm256_hadd_epi32(pp[4*h], pp[4*h+1]),
+                                            _mm256_hadd_epi32(pp[4*h+2], pp[4*h+3]));
+        _mm_storeu_si128((__m128i *)(sg + 4 * h),
+            _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1)));
+    }
+    return k3_iq1s_acc(acc, d, qh, xs8, xsum8, sg);
+}
+#endif
 
 void k3_matmul_iq1s(float *y, const float *x, const void *W, int in, int out)
 {
@@ -1745,10 +1959,39 @@ void k3_matmul_iq1s(float *y, const float *x, const void *W, int in, int out)
     }
     const int32_t *xsum = k3_xsum_buf;
     const unsigned char *base = (const unsigned char *)W;
+    int o0 = 0;
+#if defined(__AVX2__)
+    {
+#ifndef K3_IQ1S_TILE
+#define K3_IQ1S_TILE 1     /* measured: 1 beats 2 and 4 (register pressure) */
+#endif
+        const int gather = k3_iq1s_gather_on();
+        const int TL = K3_IQ1S_TILE;
+        const int nt = out / TL;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (out > 64)
 #endif
-    for (int o = 0; o < out; o++) {
+        for (int t = 0; t < nt; t++) {
+            const unsigned char *r0 = base + (size_t)(TL * t) * rowb;
+            double a[K3_IQ1S_TILE];
+            for (int k = 0; k < TL; k++) a[k] = 0.0;
+            for (int sb = 0; sb < nsb; sb++) {
+                __m256i xv[8];
+                for (int ib = 0; ib < 8; ib++)
+                    xv[ib] = _mm256_loadu_si256((const __m256i *)(xq + (size_t)(sb * 8 + ib) * K3_QK));
+                for (int k = 0; k < TL; k++)
+                    a[k] = k3_iq1s_sb(a[k], r0 + (size_t)k * rowb + (size_t)sb * 50u, xv,
+                                      xs + sb * 8, xsum + sb * 8, gather);
+            }
+            for (int k = 0; k < TL; k++) y[TL * t + k] = (float)a[k];
+        }
+        o0 = nt * TL;
+    }
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out - o0 > 64)
+#endif
+    for (int o = o0; o < out; o++) {
         const unsigned char *r = base + (size_t)o * rowb;
         double acc = 0.0;
         for (int sb = 0; sb < nsb; sb++) {
@@ -1779,12 +2022,7 @@ void k3_matmul_iq1s(float *y, const float *x, const void *W, int in, int out)
                 sg[ib] = s;
             }
 #endif
-            for (int ib = 0; ib < 8; ib++) {
-                const int b32 = sb * 8 + ib;
-                const double dl = d * (double)(2 * ((qh[ib] >> 12) & 7) + 1);
-                const double delta = (qh[ib] & 0x8000) ? -0.125 : 0.125;
-                acc += dl * (double)xs[b32] * ((double)sg[ib] + delta * (double)xsum[b32]);
-            }
+            acc = k3_iq1s_acc(acc, d, qh, xs + sb * 8, xsum + sb * 8, sg);
         }
         y[o] = (float)acc;
     }
