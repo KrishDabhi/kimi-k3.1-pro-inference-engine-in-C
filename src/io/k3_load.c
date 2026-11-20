@@ -38,6 +38,49 @@ int k3_expert_ref(const K3St *s, int layer, int expert, K3ExpertRef *r)
     memset(r, 0, sizeof *r);
     r->layer = layer; r->expert = expert;
 
+    /* IQ1_S experts (tools/iq1s_experts.py): three U8 [rows][in/256*50] tensors named
+     * weight_iq1s, no scale tensors. Chosen per expert by which name is present. */
+    snprintf(name, sizeof name, EXPERT_FMT, layer, expert, W[0], "weight_iq1s");
+    if (k3_st_find(s, name)) {
+        const K3Tensor *t[3];
+        for (int i = 0; i < 3; i++) {
+            snprintf(name, sizeof name, EXPERT_FMT, layer, expert, W[i], "weight_iq1s");
+            t[i] = k3_st_find(s, name);
+            if (!t[i]) { fprintf(stderr, "k3_load: missing %s\n", name); k3_st_note_missing(s, name); return -1; }
+            if (t[i]->dtype != K3_DT_U8 || t[i]->ndim != 2 || t[i]->shape[1] % 50) {
+                fprintf(stderr, "k3_load: %s is not U8 [rows][k*50]\n", name);
+                return -1;
+            }
+            if (t[i]->shard != t[0]->shard) {
+                fprintf(stderr, "k3_load: L%d expert %d spans shards\n", layer, expert);
+                return -1;
+            }
+            r->m[i].rows    = (int)t[i]->shape[0];
+            r->m[i].pcols   = (int)(t[i]->shape[1] / 50 * 256 / 2);
+            r->m[i].scols   = 0;
+            r->m[i].p_bytes = t[i]->nbytes;
+            r->m[i].s_bytes = 0;
+        }
+        r->fmt = K3_EXP_IQ1S;
+        r->shard = t[0]->shard;
+        int64_t lo = t[0]->off, hi = 0, own = 0;
+        for (int i = 0; i < 3; i++) {
+            if (t[i]->off < lo) lo = t[i]->off;
+            if (t[i]->off + t[i]->nbytes > hi) hi = t[i]->off + t[i]->nbytes;
+            own += t[i]->nbytes;
+        }
+        r->contiguous = (hi - lo == own);
+        int64_t o = 0;
+        for (int i = 0; i < 3; i++) {
+            r->m[i].p_off = r->contiguous ? t[i]->off - lo : o;
+            o += r->m[i].p_bytes;
+            r->m[i].s_off = r->m[i].p_off + r->m[i].p_bytes;   /* zero-length */
+        }
+        r->off = lo;
+        r->nbytes = own;
+        return 0;
+    }
+
     for (int i = 0; i < 3; i++) {
         snprintf(name, sizeof name, EXPERT_FMT, layer, expert, W[i], "weight_packed");
         pk[i] = k3_st_find(s, name);
@@ -140,6 +183,15 @@ int64_t k3_expert_load(const K3St *s, const K3ExpertRef *r, unsigned char *buf)
     static const char *W[3] = { "w1", "w2", "w3" };
     char name[256];
     int64_t got = 0;
+    if (r->fmt == K3_EXP_IQ1S) {
+        for (int i = 0; i < 3; i++) {
+            snprintf(name, sizeof name, EXPERT_FMT, r->layer, r->expert, W[i], "weight_iq1s");
+            const K3Tensor *p = k3_st_find(s, name);
+            if (!p) return got;
+            got += k3_st_read(s, p, buf + r->m[i].p_off);
+        }
+        return got;
+    }
     for (int i = 0; i < 3; i++) {
         snprintf(name, sizeof name, EXPERT_FMT, r->layer, r->expert, W[i], "weight_packed");
         const K3Tensor *p = k3_st_find(s, name);
@@ -206,6 +258,10 @@ void k3_expert_dequant(const K3ExpertRef *r, const unsigned char *buf,
     float *out[3] = { w1, w2, w3 };
     for (int i = 0; i < 3; i++) {
         if (!out[i]) continue;
+        if (r->fmt == K3_EXP_IQ1S) {
+            k3_dequant_iq1s(out[i], buf + r->m[i].p_off, (int64_t)r->m[i].rows * r->m[i].pcols * 2);
+            continue;
+        }
         k3_mxfp4_dequant(out[i], buf + r->m[i].p_off, buf + r->m[i].s_off,
                          r->m[i].rows, r->m[i].pcols, K3_MXFP4_GROUP);
     }

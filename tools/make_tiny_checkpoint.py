@@ -201,7 +201,8 @@ K31_DSA = {"dsa_layers": [4, 8, 12, 13], "index_num_heads": 8, "index_head_dim":
            "index_topk": 6}
 
 
-def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = False):
+def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = False,
+          iq1s_dims: bool = False):
     torch.manual_seed(seed)
     kw = dict(moe_intermediate_size=64)
     if k31:
@@ -210,6 +211,11 @@ def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = Fals
         # every trunk matrix's input width a multiple of 32, so the whole trunk can be
         # block-quantised (Q8_0 / Q4_0): f_b_proj reads kda_head_dim
         kw["kda_head_dim"] = 32
+    if iq1s_dims:
+        # IQ1_S blocks are 256 weights: the expert input widths (latent, moe_inter)
+        # must be multiples of 256, as they are in K3 (3584, 3072)
+        kw["routed_expert_hidden_size"] = 256
+        kw["moe_intermediate_size"] = 256
     cfg = tiny_config(**kw)
     model = K3Model(cfg).to(torch.float32).eval()
     with torch.no_grad():
@@ -271,10 +277,12 @@ def main():
                     help="dims divisible by 32 everywhere, for quantised-trunk tests")
     ap.add_argument("--gentle", action="store_true",
                     help="plain std-0.02 init (non-chaotic), for quantisation comparisons")
+    ap.add_argument("--iq1s-dims", action="store_true",
+                    help="latent and moe_inter 256, so experts can be IQ1_S")
     a = ap.parse_args()
 
     os.makedirs(a.out_dir, exist_ok=True)
-    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle)
+    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle, a.iq1s_dims)
     ids = [int(v) for v in a.prompt_ids.split(",") if v != ""]
     print("model: hidden %d, layers %d, vocab %d, experts %d, moe_inter %d" %
           (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size,

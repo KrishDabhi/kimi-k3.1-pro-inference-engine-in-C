@@ -32,6 +32,8 @@ typedef struct {
     int64_t s_off, s_bytes;   /* E8M0 scales,    offset WITHIN the run */
     int     rows, pcols;      /* packed is [rows][pcols]; logical width is pcols*2 */
     int     scols;            /* scales are [rows][scols], scols == pcols*2/32     */
+                              /* IQ1_S: packed is the [rows][in/256*50] block run,
+                               * s_bytes == 0, pcols*2 is still the logical width  */
 } K3QMat;
 
 typedef struct {
@@ -41,6 +43,7 @@ typedef struct {
     int64_t nbytes;           /* total bytes, 17,547,264 for real K3   */
     int     contiguous;       /* 1 when one pread suffices             */
     K3QMat  m[3];             /* w1, w2, w3                            */
+    int     fmt;              /* K3_EXP_MXFP4 or K3_EXP_IQ1S (k3.h)    */
 } K3ExpertRef;
 
 /* Resolve the six tensors of one expert and validate their geometry. Returns 0 on

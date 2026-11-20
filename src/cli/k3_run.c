@@ -1489,10 +1489,22 @@ int main(int argc, char **argv)
      * hold it fails with a number rather than an OOM kill. ---- */
     const int NL = (want_layers > 0 && want_layers < c.n_layers) ? want_layers : c.n_layers;
     int64_t total = 0; int missing = 0;
-    for (int L = 0; L < NL; L++) {
-        const int64_t n = k3_bind_layer_bytes(&st, &c, L);
-        if (n < 0) { missing++; continue; }
-        total += n;
+    if (trunk_dir) {
+        /* The trunk comes from the packed file, which k3_trunk_open validates against
+         * its manifest and k3_bind_layer_mem checks tensor by tensor. Requiring the same
+         * tensors in the shard set too would force a second, unused copy of the trunk on
+         * disk (113 GB for K3.1 Pro), which is exactly what a quantised-trunk setup with
+         * IQ1_S expert shards (tools/iq1s_experts.py) does not have. */
+        char tp[1024];
+        snprintf(tp, sizeof tp, "%s/trunk.bin", trunk_dir);
+        FILE *tf = fopen(tp, "rb");
+        if (tf) { if (fseek(tf, 0, SEEK_END) == 0) total = (int64_t)ftell(tf); fclose(tf); }
+    } else {
+        for (int L = 0; L < NL; L++) {
+            const int64_t n = k3_bind_layer_bytes(&st, &c, L);
+            if (n < 0) { missing++; continue; }
+            total += n;
+        }
     }
     if (missing) {
         fprintf(stderr, "\n%d of %d layers are missing tensors in this shard set. "

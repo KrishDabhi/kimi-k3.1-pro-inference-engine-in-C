@@ -784,10 +784,10 @@ void k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,
                                     "this token is CORRUPT\n", w->layer, idx[j]);
                     continue;
                 }
-                k3_matmul_mxfp4(gu,     z, q.p1, q.s1, L, I, K3_MXFP4_GROUP);
-                k3_matmul_mxfp4(gu + I, z, q.p3, q.s3, L, I, K3_MXFP4_GROUP);
+                k3_expert_mm(gu,     z, q.p1, q.s1, q.fmt, L, I);
+                k3_expert_mm(gu + I, z, q.p3, q.s3, q.fmt, L, I);
                 k3_situ_glu(act, gu, I, c->situ_b1, c->situ_b2);
-                k3_matmul_mxfp4(edn, act, q.p2, q.s2, I, L, K3_MXFP4_GROUP);
+                k3_expert_mm(edn, act, q.p2, q.s2, q.fmt, I, L);
             } else {
                 const float *e1 = w->w1 + (size_t)idx[j] * I * L;   /* gate */
                 const float *e3 = w->w3 + (size_t)idx[j] * I * L;   /* up   */
@@ -944,10 +944,10 @@ static void moe_prefill_chunk(float *out, const float *x, const K3MoeW *w,
             const float *zt = zz  + (size_t)t * Ll;
             for (int j = 0; j < K; j++) {
                 if (it[j] != e) continue;
-                k3_matmul_mxfp4(gu,     zt, q.p1, q.s1, Ll, I, K3_MXFP4_GROUP);
-                k3_matmul_mxfp4(gu + I, zt, q.p3, q.s3, Ll, I, K3_MXFP4_GROUP);
+                k3_expert_mm(gu,     zt, q.p1, q.s1, q.fmt, Ll, I);
+                k3_expert_mm(gu + I, zt, q.p3, q.s3, q.fmt, Ll, I);
                 k3_situ_glu(act, gu, I, c->situ_b1, c->situ_b2);
-                k3_matmul_mxfp4(edn, act, q.p2, q.s2, I, Ll, K3_MXFP4_GROUP);
+                k3_expert_mm(edn, act, q.p2, q.s2, q.fmt, I, Ll);
                 memcpy(contrib + ((size_t)t * K + j) * Ll, edn, (size_t)Ll * sizeof(float));
             }
         }
@@ -1612,6 +1612,125 @@ void k3_dequant_blocks(float *dst, const void *src, int wdt, int64_t n)
                 o[j + 16] = d * (float)((int)(blk[2 + j] >> 4) - 8);
             }
         }
+    }
+}
+
+/* ------------------------------------------------------------ IQ1_S experts (1.56 bpw) ----
+ * ggml's IQ1_S block, 256 weights in 50 bytes:
+ *   fp16 d | uint8 qs[32] | uint16 qh[8]
+ * Sub-block ib (weights 32*ib .. 32*ib+31) has scale dl = d * (2*((qh[ib] >> 12) & 7) + 1),
+ * offset delta = (qh[ib] & 0x8000) ? -1/8 : +1/8, and four groups of 8 weights whose
+ * codebook index is qs[4*ib + l] | (((qh[ib] >> 3*l) & 7) << 8); the weights are
+ * dl * (grid[j] + delta) with grid[j] in {-1, 0, +1} (ggml dequantize_row_iq1_s).
+ *
+ * The activation is quantised per 32 exactly as for Q8_0, which lines up with IQ1_S's
+ * 32-weight sub-blocks, so each sub-block contributes
+ *     dl * dx * ( sum_j grid_j * xq_j  +  delta * sum_j xq_j )
+ * Both sums are exact integers, delta * integer is exact in double, and sub-blocks are
+ * accumulated in order: the scalar and AVX2 builds agree to the bit. */
+#include "k3_iq1s_grid.h"
+
+static __thread int32_t *k3_xsum_buf;
+static __thread int      k3_xsum_cap;
+
+void k3_dequant_iq1s(float *dst, const void *src, int64_t n)
+{
+    const unsigned char *p = (const unsigned char *)src;
+    for (int64_t sb = 0; sb < n / 256; sb++) {
+        const unsigned char *blk = p + sb * 50;
+        uint16_t dh; memcpy(&dh, blk, 2);
+        const float d = k3_f16f(dh);
+        const unsigned char *qs = blk + 2;
+        for (int ib = 0; ib < 8; ib++) {
+            uint16_t qh; memcpy(&qh, blk + 34 + 2 * ib, 2);
+            const float dl = d * (float)(2 * ((qh >> 12) & 7) + 1);
+            const float delta = (qh & 0x8000) ? -K3_IQ1S_DELTA : K3_IQ1S_DELTA;
+            for (int l = 0; l < 4; l++) {
+                const uint64_t g = k3_iq1s_grid[qs[4 * ib + l] | (((qh >> (3 * l)) & 7) << 8)];
+                for (int j = 0; j < 8; j++)
+                    dst[sb * 256 + ib * 32 + l * 8 + j] = dl * ((float)(int8_t)(g >> (8 * j)) + delta);
+            }
+        }
+    }
+}
+
+void k3_matmul_iq1s(float *y, const float *x, const void *W, int in, int out)
+{
+    if (in % 256) k3_fatal_bound("IQ1_S row width % 256", (long)(in % 256), 0);
+    const int nsb = in / 256;
+    const size_t rowb = (size_t)nsb * 50u;
+    if (k3_qact_f32()) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out > 64)
+#endif
+        for (int o = 0; o < out; o++) {
+            float wb[256]; double acc = 0.0;
+            for (int sb = 0; sb < nsb; sb++) {
+                k3_dequant_iq1s(wb, (const unsigned char *)W + (size_t)o * rowb + (size_t)sb * 50, 256);
+                for (int i = 0; i < 256; i++) acc += (double)wb[i] * (double)x[sb * 256 + i];
+            }
+            y[o] = (float)acc;
+        }
+        return;
+    }
+    int8_t *xq; float *xs;
+    k3_quant_act(x, in, &xq, &xs);
+    const int n32 = in / K3_QK;
+    if (n32 > k3_xsum_cap) {
+        free(k3_xsum_buf);
+        k3_xsum_buf = (int32_t *)malloc((size_t)n32 * sizeof(int32_t));
+        if (!k3_xsum_buf) k3_fatal_oom("activation sum buffer", (size_t)n32 * 4);
+        k3_xsum_cap = n32;
+    }
+    for (int b = 0; b < n32; b++) {                 /* sum of each 32-block, exact */
+        int32_t sq = 0;
+        for (int i = 0; i < K3_QK; i++) sq += xq[b * K3_QK + i];
+        k3_xsum_buf[b] = sq;
+    }
+    const int32_t *xsum = k3_xsum_buf;
+    const unsigned char *base = (const unsigned char *)W;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out > 64)
+#endif
+    for (int o = 0; o < out; o++) {
+        const unsigned char *r = base + (size_t)o * rowb;
+        double acc = 0.0;
+        for (int sb = 0; sb < nsb; sb++) {
+            const unsigned char *blk = r + (size_t)sb * 50u;
+            uint16_t dh; memcpy(&dh, blk, 2);
+            const double d = (double)k3_f16f(dh);
+            const unsigned char *qs = blk + 2;
+            uint16_t qh[8]; memcpy(qh, blk + 34, 16);
+            int32_t sg[8];
+#if defined(__AVX2__)
+            for (int ib = 0; ib < 8; ib++) {
+                const __m256i g = _mm256_set_epi64x(
+                    (long long)k3_iq1s_grid[qs[4*ib+3] | (((qh[ib] >> 9) & 7) << 8)],
+                    (long long)k3_iq1s_grid[qs[4*ib+2] | (((qh[ib] >> 6) & 7) << 8)],
+                    (long long)k3_iq1s_grid[qs[4*ib+1] | (((qh[ib] >> 3) & 7) << 8)],
+                    (long long)k3_iq1s_grid[qs[4*ib+0] | (((qh[ib] >> 0) & 7) << 8)]);
+                sg[ib] = k3_dot32_i8(g, _mm256_loadu_si256(
+                    (const __m256i *)(xq + (size_t)(sb * 8 + ib) * K3_QK)));
+            }
+#else
+            for (int ib = 0; ib < 8; ib++) {
+                int32_t s = 0;
+                const int8_t *q = xq + (size_t)(sb * 8 + ib) * K3_QK;
+                for (int l = 0; l < 4; l++) {
+                    const uint64_t g = k3_iq1s_grid[qs[4*ib+l] | (((qh[ib] >> (3*l)) & 7) << 8)];
+                    for (int j = 0; j < 8; j++) s += (int32_t)(int8_t)(g >> (8 * j)) * q[l * 8 + j];
+                }
+                sg[ib] = s;
+            }
+#endif
+            for (int ib = 0; ib < 8; ib++) {
+                const int b32 = sb * 8 + ib;
+                const double dl = d * (double)(2 * ((qh[ib] >> 12) & 7) + 1);
+                const double delta = (qh[ib] & 0x8000) ? -0.125 : 0.125;
+                acc += dl * (double)xs[b32] * ((double)sg[ib] + delta * (double)xsum[b32]);
+            }
+        }
+        y[o] = (float)acc;
     }
 }
 

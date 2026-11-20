@@ -501,6 +501,10 @@ test: $(CLI_BIN) $(TEST_BINS)
 	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
 	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_quant_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
 	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
+	@echo "== IQ1_S experts (GGUF -> iq1s_experts.py) + Q8_0 trunk end to end =="; \
+	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
+	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_iq1s_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
+	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
 	@echo "== full-model oracle, Kimi K3.1 (DSA) =="; ./$(BIN)/k3_model $(FIXTURES)/k31
 	@echo "== DSA negative control: dense attention must FAIL the K3.1 oracle =="; \
 	  neg=$$(mktemp -d) && cp $(FIXTURES)/k31/* $$neg/ && \

@@ -303,6 +303,10 @@ enum { K3_WF32 = 0, K3_WBF16 = 1, K3_WI8 = 2, K3_WQ8_0 = 3, K3_WQ4_0 = 4 };
 void k3_matmul_q8_0(float *y, const float *x, const void *W, int in, int out);
 void k3_matmul_q4_0(float *y, const float *x, const void *W, int in, int out);
 void k3_dequant_blocks(float *dst, const void *src, int wdt, int64_t n);
+/* IQ1_S routed experts (1.5625 bits/weight, ggml block layout, see k3_ops.c). `in` must be
+ * a multiple of 256 (K3 / K3.1: latent 3584 = 14 x 256, moe_inter 3072 = 12 x 256). */
+void k3_matmul_iq1s(float *y, const float *x, const void *W, int in, int out);
+void k3_dequant_iq1s(float *dst, const void *src, int64_t n);
 /* IEEE half -> float, exact, no F16C dependency. */
 static inline float k3_f16f(uint16_t h)
 {
@@ -376,11 +380,18 @@ static inline size_t k3_row_bytes(int wdt, int in)
  * expert is 132 MB against 17.55 MB packed, and a token touches 1,472 of them, so
  * widening on load would need 194 GB per token. k3_matmul_mxfp4 consumes these directly.
  */
+/* Routed-expert storage formats. MXFP4 is the released checkpoint's QAT format;
+ * IQ1_S is ggml's 1.5625-bit format (weight_iq1s tensors, written by
+ * tools/iq1s_experts.py), 2.7x fewer bytes per expert. */
+enum { K3_EXP_MXFP4 = 0, K3_EXP_IQ1S = 1 };
+
 typedef struct {
     const unsigned char *p1, *s1;        /* w1 gate, packed and E8M0 scales           */
     const unsigned char *p3, *s3;        /* w3 up                                     */
     const unsigned char *p2, *s2;        /* w2 down                                   */
+    int fmt;                             /* K3_EXP_*; for IQ1_S the s* are unused     */
 } K3ExpertQ;
+
 
 /* A source of experts. get() must leave the returned pointers valid until the caller
  * finishes the token; a cache satisfies that by pinning what the current token needs
@@ -635,6 +646,14 @@ void k3_mxfp4_dequant(float *out, const unsigned char *packed,
  * becoming 132 MB. See the comment on the definition. */
 void k3_matmul_mxfp4(float *y, const float *x, const unsigned char *packed,
                      const unsigned char *scales, int in, int rows, int group);
+
+/* y[rows] = W x for one routed-expert matrix, in whichever format it is stored. */
+static inline void k3_expert_mm(float *y, const float *x, const unsigned char *p,
+                                const unsigned char *s, int fmt, int in, int rows)
+{
+    if (fmt == K3_EXP_IQ1S) k3_matmul_iq1s(y, x, p, in, rows);
+    else                    k3_matmul_mxfp4(y, x, p, s, in, rows, K3_MXFP4_GROUP);
+}
 
 #ifdef __cplusplus
 }

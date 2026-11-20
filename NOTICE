@@ -51,3 +51,7 @@ Kimi K3 is released by Moonshot AI under its own license. Obtain the weights fro
 official distribution and comply with that license; nothing here grants any rights to
 them. docs/kimi-k3-tech-report.pdf is included for reference and remains the property of
 its authors.
+
+src/core/k3_iq1s_grid.h contains the IQ1_S codebook copied from ggml
+(https://github.com/ggml-org/llama.cpp, ggml/src/ggml-common.h), Copyright (c) 2023-2026
+The ggml authors, distributed under the MIT License (full text in that file).

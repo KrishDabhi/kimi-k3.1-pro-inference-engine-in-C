@@ -53,6 +53,47 @@ static double ref_row(const unsigned char *row, int wdt, const float *x, int in)
     return acc;
 }
 
+/* IQ1_S reference: dequantise with k3_dequant_iq1s (pinned to ggml by the fixture
+ * check), then the same int8-per-32 activation contract as Q8_0. */
+static int run_iq1s(int in, int out, uint64_t *digest)
+{
+    const size_t rowb = (size_t)(in / 256) * 50;
+    unsigned char *W = (unsigned char *)malloc(rowb * out);
+    for (size_t i = 0; i < rowb * out; i++) W[i] = (unsigned char)rnd();
+    for (int o = 0; o < out; o++)
+        for (int sb = 0; sb < in / 256; sb++) {
+            const uint16_t h = f2h((float)((rnd() % 1000) + 1) * 3e-5f);
+            memcpy(W + o * rowb + (size_t)sb * 50, &h, 2);
+        }
+    float *x = (float *)malloc((size_t)in * sizeof(float));
+    for (int i = 0; i < in; i++) x[i] = ((float)(rnd() % 20001) - 10000.0f) * 1e-4f;
+    float *y = (float *)malloc((size_t)out * sizeof(float));
+    float *w = (float *)malloc((size_t)in * sizeof(float));
+    k3_matmul_iq1s(y, x, W, in, out);
+    double worst = 0.0;
+    for (int o = 0; o < out; o++) {
+        k3_dequant_iq1s(w, W + o * rowb, in);
+        double acc = 0.0;
+        for (int b = 0; b < in / 32; b++) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) if (fabsf(x[b * 32 + i]) > amax) amax = fabsf(x[b * 32 + i]);
+            const float dx = amax / 127.0f, id = dx > 0 ? 1.0f / dx : 0.0f;
+            double s = 0.0;
+            for (int i = 0; i < 32; i++) s += (double)w[b * 32 + i] * (double)lrintf(x[b * 32 + i] * id);
+            acc += s * (double)dx;
+        }
+        const double e = fabs((double)y[o] - acc) / (fabs(acc) + 1e-6);
+        if (e > worst) worst = e;
+        uint32_t bits; memcpy(&bits, &y[o], 4);
+        *digest = (*digest ^ bits) * 1099511628211ull;
+    }
+    const int ok = worst < 1e-5;
+    printf("  IQ1_S %5d x %-5d  max rel err vs dequantised reference %.2e  %s\n",
+           out, in, worst, ok ? "PASS" : "FAIL");
+    free(W); free(x); free(y); free(w);
+    return ok;
+}
+
 static int run(int wdt, const char *name, int in, int out, uint64_t *digest)
 {
     const int bsz = wdt == K3_WQ8_0 ? 34 : 18;
@@ -85,8 +126,9 @@ static int run(int wdt, const char *name, int in, int out, uint64_t *digest)
     return ok;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const char *fixture = argc > 1 ? argv[1] : "tests/fixtures/iq1s_ggml.bin";
     int ok = 1;
     uint64_t digest = 1469598103934665603ull;
 
@@ -106,6 +148,22 @@ int main(void)
         ok &= run(K3_WQ8_0, "Q8_0", shapes[s][0], shapes[s][1], &digest);
         ok &= run(K3_WQ4_0, "Q4_0", shapes[s][0], shapes[s][1], &digest);
     }
+    /* IQ1_S decode pinned to ggml: 4 blocks and ggml's dequantize_row_iq1_s output */
+    {
+        FILE *f = fopen(fixture, "rb");
+        unsigned char blk[200]; float want[1024], got[1024];
+        int fx_ok = f && fread(blk, 1, 200, f) == 200 && fread(want, 4, 1024, f) == 1024;
+        if (f) fclose(f);
+        if (fx_ok) {
+            k3_dequant_iq1s(got, blk, 1024);
+            fx_ok = memcmp(got, want, sizeof got) == 0;
+        }
+        printf("  IQ1_S decode == ggml dequantize_row_iq1_s (%s): %s\n",
+               fixture, fx_ok ? "PASS" : "FAIL");
+        ok &= fx_ok;
+    }
+    ok &= run_iq1s(3584, 96, &digest);    /* expert gate/up: latent in      */
+    ok &= run_iq1s(3072, 96, &digest);    /* expert down: moe_inter in      */
     printf("  output digest %016llx\n", (unsigned long long)digest);
     printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
