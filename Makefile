@@ -492,6 +492,15 @@ test: $(CLI_BIN) $(TEST_BINS)
 	@echo "== real dimensions ==";   ./$(BIN)/scale_test
 	@echo "== trunk streaming ==";   ./$(BIN)/test_trunk
 	@echo "== full-model oracle =="; ./$(BIN)/k3_model $(FIXTURES)
+	@echo "== Q8_0 / Q4_0 trunk kernels, native and scalar must agree to the bit =="; \
+	  $(CC) $(CFLAGS) $(INCLUDES) tests/unit/test_qblock.c src/core/k3_ops.c -lm $(LDFLAGS) -o $(BIN)/test_qblock && \
+	  $(CC) $(filter-out -march=native,$(CFLAGS)) -mno-avx2 -mno-avx -mno-fma $(INCLUDES) tests/unit/test_qblock.c src/core/k3_ops.c -lm $(LDFLAGS) -o $(BIN)/test_qblock_scalar && \
+	  ./$(BIN)/test_qblock && a=$$(./$(BIN)/test_qblock | grep digest) && b=$$(./$(BIN)/test_qblock_scalar | grep digest) && \
+	  { [ "$$a" = "$$b" ] && echo "  scalar build: $$b  (identical)" || { echo "  scalar build differs: $$b"; exit 1; }; }
+	@echo "== quantised trunk end to end (pack -> quant -> bin/k3 --trunk) =="; \
+	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
+	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_quant_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
+	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
 	@echo "== full-model oracle, Kimi K3.1 (DSA) =="; ./$(BIN)/k3_model $(FIXTURES)/k31
 	@echo "== DSA negative control: dense attention must FAIL the K3.1 oracle =="; \
 	  neg=$$(mktemp -d) && cp $(FIXTURES)/k31/* $$neg/ && \

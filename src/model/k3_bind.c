@@ -352,6 +352,8 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
     size_t w = 0;
     int narrowed_all = 1;
     int i8_seen = 0;
+    int qblk = 0;          /* K3_WQ8_0 or K3_WQ4_0 once a block-quantised matrix is seen */
+    int bf16_narrow = 0;   /* a matmul weight bound as bf16                              */
     for (int i = 0; i < p.n; i++) {
         Req *q = &p.r[i];
         int64_t off = 0, nb = 0; int dt = 0;
@@ -365,6 +367,39 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
          * buffer here, row scale times int8, exactly parallel to the bf16 widen path.
          * The element-count check does not apply to the scale-interleaved layout; the
          * packer owns the shape. */
+        /* Block-quantised trunk (tools/quant_trunk.py). A matmul weight is pointed at
+         * as is and tags the layer; a tensor read elementwise as fp32 is dequantised
+         * into the widen buffer. One block format per layer: the tag is per struct. */
+        if (dt == K3_DT_Q8_0 || dt == K3_DT_Q4_0) {
+            const int wq = dt == K3_DT_Q8_0 ? K3_WQ8_0 : K3_WQ4_0;
+            const int64_t bsz = dt == K3_DT_Q8_0 ? 34 : 18;
+            if (q->take % K3_QK || nb != (q->take / K3_QK) * bsz
+                || (q->want >= 0 && q->take != q->want)) {
+                fprintf(stderr, "k3_bind_mem: %s: %lld bytes is not %lld elements of %s\n",
+                        q->name, (long long)nb, (long long)q->take,
+                        dt == K3_DT_Q8_0 ? "Q8_0" : "Q4_0");
+                return -1;
+            }
+            if (q->narrow) {
+                if (qblk && qblk != wq) {
+                    fprintf(stderr, "k3_bind_mem: layer %d mixes Q8_0 and Q4_0\n", L);
+                    return -1;
+                }
+                qblk = wq;
+                *q->dest = run + off;
+                continue;
+            }
+            w = (w + 7u) & ~(size_t)7u;
+            if (w + (size_t)q->take * 4 > widen_cap) {
+                fprintf(stderr, "k3_bind_mem: widen area too small at %s\n", q->name);
+                return -1;
+            }
+            float *dst = (float *)(widen + w);
+            k3_dequant_blocks(dst, run + off, wq, q->take);
+            *q->dest = dst;
+            w += (size_t)q->take * 4;
+            continue;
+        }
         if (dt == K3_DT_I8R) {
             if (q->narrow) {
                 *q->dest = run + off;
@@ -420,7 +455,7 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
 
         if (q->narrow) {
             if (dt != K3_DT_BF16) { narrowed_all = 0; }   /* handled below */
-            else { *q->dest = run + off; continue; }
+            else { *q->dest = run + off; bf16_narrow = 1; continue; }
         }
 
         /* Wanted as fp32. If it is already F32 on disk, point at it; a prefix take
@@ -444,7 +479,12 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
         w += (size_t)q->take * 4;
     }
 
-    if (!narrowed_all && !i8_seen) {
+    if (qblk && (i8_seen || bf16_narrow || !narrowed_all)) {
+        fprintf(stderr, "k3_bind_mem: layer %d mixes block-quantised and other matrices; "
+                        "quantise every matmul weight of a layer or none\n", L);
+        return -1;
+    }
+    if (!narrowed_all && !i8_seen && !qblk) {
         /* A large matrix was not BF16 in the packed run. The tag is per struct, so this
          * cannot be described; refuse rather than read fp32 bytes as bf16. */
         fprintf(stderr, "k3_bind_mem: layer %d has a non-BF16 large tensor\n", L);
@@ -453,7 +493,7 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
 
     /* An int8 draft trunk has every matmul weight as I8R (norms stay f32), so one tag
      * describes the layer. The two formats are never mixed within a packed trunk. */
-    const int lw = i8_seen ? K3_WI8 : K3_WBF16;
+    const int lw = qblk ? qblk : (i8_seen ? K3_WI8 : K3_WBF16);
     b->kda.wdt = b->mla.wdt = b->moe.wdt = b->lay.wdt = lw;
     b->lay.kda = is_mla ? NULL : &b->kda;
     b->lay.mla = is_mla ? &b->mla : NULL;

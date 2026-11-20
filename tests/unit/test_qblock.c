@@ -1,0 +1,112 @@
+/* test_qblock.c - the Q8_0 / Q4_0 trunk kernels.
+ *
+ * 1. Each kernel agrees with a reference built from first principles: dequantise every
+ *    weight block (k3_dequant_blocks), quantise the activation exactly as the kernel's
+ *    contract says (int8 per 32, scale absmax/127, round half to even), and accumulate
+ *    sum_b dw*dx*sum_i wq*xq in double. Any layout error (nibble order, scale position,
+ *    block stride) gives errors of order 1, not 1e-12.
+ * 2. Nibble order is pinned by a hand-built block: element j must decode from the LOW
+ *    nibble of qs[j] and element j+16 from the HIGH nibble (ggml's layout).
+ * 3. A digest of every output bit is printed. The Makefile builds this test twice,
+ *    once native (AVX2) and once with AVX2 disabled, and requires identical digests:
+ *    the integer block sums make the two paths bit-identical by construction.
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "k3.h"
+
+static uint32_t rs = 2463534242u;
+static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs; }
+
+static uint16_t f2h(float f)   /* round-to-nearest float -> half for test data only */
+{
+    union { float f; uint32_t u; } v; v.f = f;
+    const uint32_t s = (v.u >> 16) & 0x8000u;
+    int e = (int)((v.u >> 23) & 0xff) - 127 + 15;
+    uint32_t m = v.u & 0x7fffffu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7c00u);
+    uint32_t h = s | ((uint32_t)e << 10) | (m >> 13);
+    if (m & 0x1000u) h++;
+    return (uint16_t)h;
+}
+
+static double ref_row(const unsigned char *row, int wdt, const float *x, int in)
+{
+    float *w = (float *)malloc((size_t)in * sizeof(float));
+    k3_dequant_blocks(w, row, wdt, in);
+    double acc = 0.0;
+    for (int b = 0; b < in / 32; b++) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) if (fabsf(x[b * 32 + i]) > amax) amax = fabsf(x[b * 32 + i]);
+        const float dx = amax / 127.0f, id = dx > 0 ? 1.0f / dx : 0.0f;
+        double s = 0.0;
+        for (int i = 0; i < 32; i++)
+            s += (double)w[b * 32 + i] * (double)lrintf(x[b * 32 + i] * id);
+        acc += s * (double)dx;
+    }
+    free(w);
+    return acc;
+}
+
+static int run(int wdt, const char *name, int in, int out, uint64_t *digest)
+{
+    const int bsz = wdt == K3_WQ8_0 ? 34 : 18;
+    const size_t rowb = (size_t)(in / 32) * bsz;
+    unsigned char *W = (unsigned char *)malloc(rowb * out);
+    for (size_t i = 0; i < rowb * out; i++) W[i] = (unsigned char)rnd();
+    for (int o = 0; o < out; o++)
+        for (int b = 0; b < in / 32; b++) {
+            const float d = (float)((rnd() % 1000) + 1) * 1e-5f * ((rnd() & 1) ? 1 : -1);
+            const uint16_t h = f2h(d);
+            memcpy(W + o * rowb + (size_t)b * bsz, &h, 2);
+        }
+    float *x = (float *)malloc((size_t)in * sizeof(float));
+    for (int i = 0; i < in; i++) x[i] = ((float)(rnd() % 20001) - 10000.0f) * 1e-4f;
+    float *y = (float *)malloc((size_t)out * sizeof(float));
+    if (wdt == K3_WQ8_0) k3_matmul_q8_0(y, x, W, in, out);
+    else                 k3_matmul_q4_0(y, x, W, in, out);
+    double worst = 0.0;
+    for (int o = 0; o < out; o++) {
+        const double r = ref_row(W + o * rowb, wdt, x, in);
+        const double e = fabs((double)y[o] - r) / (fabs(r) + 1e-6);
+        if (e > worst) worst = e;
+        uint32_t bits; memcpy(&bits, &y[o], 4);
+        *digest = (*digest ^ bits) * 1099511628211ull;
+    }
+    const int ok = worst < 1e-6;
+    printf("  %-5s %5d x %-5d  max rel err vs dequantised reference %.2e  %s\n",
+           name, out, in, worst, ok ? "PASS" : "FAIL");
+    free(W); free(x); free(y);
+    return ok;
+}
+
+int main(void)
+{
+    int ok = 1;
+    uint64_t digest = 1469598103934665603ull;
+
+    /* nibble order: element j = low nibble of qs[j], element j+16 = high nibble */
+    unsigned char blk[18]; const uint16_t one = f2h(1.0f);
+    memcpy(blk, &one, 2);
+    for (int j = 0; j < 16; j++) blk[2 + j] = (unsigned char)((j & 0xf) | ((15 - j) << 4));
+    float deq[32]; k3_dequant_blocks(deq, blk, K3_WQ4_0, 32);
+    int nib_ok = 1;
+    for (int j = 0; j < 16; j++)
+        if (deq[j] != (float)(j - 8) || deq[j + 16] != (float)(15 - j - 8)) nib_ok = 0;
+    printf("  Q4_0 nibble order (low = j, high = j+16): %s\n", nib_ok ? "PASS" : "FAIL");
+    ok &= nib_ok;
+
+    const int shapes[][2] = { {7168, 96}, {1536, 64}, {512, 128}, {33792, 8} };
+    for (unsigned s = 0; s < sizeof shapes / sizeof *shapes; s++) {
+        ok &= run(K3_WQ8_0, "Q8_0", shapes[s][0], shapes[s][1], &digest);
+        ok &= run(K3_WQ4_0, "Q4_0", shapes[s][0], shapes[s][1], &digest);
+    }
+    printf("  output digest %016llx\n", (unsigned long long)digest);
+    printf("%s\n", ok ? "ALL PASS" : "FAILED");
+    return ok ? 0 : 1;
+}

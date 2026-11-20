@@ -96,6 +96,8 @@ static int dt_of(const char *s)
     if (!strcmp(s, "U8"))   return K3_DT_U8;
     if (!strcmp(s, "F16"))  return K3_DT_F16;
     if (!strcmp(s, "I8R"))  return K3_DT_I8R;
+    if (!strcmp(s, "Q8_0")) return K3_DT_Q8_0;
+    if (!strcmp(s, "Q4_0")) return K3_DT_Q4_0;
     return K3_DT_UNKNOWN;
 }
 

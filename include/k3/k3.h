@@ -286,7 +286,40 @@ void k3_attn_res(float *out, const float *src, const float *fold,
  * never emitted directly and it carries no exactness contract, which is what lets it use
  * a fast, non-deterministic kernel. Each row is stored inline as [f32 scale][int8 * in],
  * so a matrix stays a single tagged pointer. Never tagged on the exact model. */
-enum { K3_WF32 = 0, K3_WBF16 = 1, K3_WI8 = 2 };
+enum { K3_WF32 = 0, K3_WBF16 = 1, K3_WI8 = 2, K3_WQ8_0 = 3, K3_WQ4_0 = 4 };
+
+/* K3_WQ8_0 / K3_WQ4_0: block-quantised trunk weights in ggml's exact block layouts, so a
+ * GGUF Q8_0 / Q4_0 tensor's bytes can be used as they are:
+ *   Q8_0  per 32 weights: fp16 d, int8 q[32]                 34 B   w = d * q
+ *   Q4_0  per 32 weights: fp16 d, uint8 qs[16]               18 B   w = d * (nib - 8)
+ *         qs[j] low nibble = weight j, high nibble = weight j+16 (ggml quantize_row_q4_0)
+ * Rows are whole blocks, so `in` must be a multiple of 32 (every K3 trunk matrix is).
+ * The kernels quantise the activation to int8 per 32 (f32 scale), take each block's
+ * integer dot product EXACTLY, and accumulate blocks in index order in double: the
+ * scalar and AVX2 builds agree to the bit, which is the same contract the bf16 kernel
+ * keeps. These are approximations of the bf16 checkpoint by construction; the exact
+ * reference is the bf16 trunk. */
+#define K3_QK 32
+void k3_matmul_q8_0(float *y, const float *x, const void *W, int in, int out);
+void k3_matmul_q4_0(float *y, const float *x, const void *W, int in, int out);
+void k3_dequant_blocks(float *dst, const void *src, int wdt, int64_t n);
+/* IEEE half -> float, exact, no F16C dependency. */
+static inline float k3_f16f(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t e = (h >> 10) & 0x1fu, m = h & 0x3ffu, u;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {                                  /* subnormal: renormalise */
+            e = 127 - 15 + 1;
+            while (!(m & 0x400u)) { m <<= 1; e--; }
+            m &= 0x3ffu;
+            u = s | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) u = s | 0x7f800000u | (m << 13);
+    else u = s | ((e + 127 - 15) << 23) | (m << 13);
+    union { uint32_t u; float f; } v; v.u = u; return v.f;
+}
 
 /* bf16 -> f32 is a pure left shift: bf16 IS the top 16 bits of an f32. No rounding,
  * no table, no exponent rebias. */
@@ -308,9 +341,11 @@ void k3_matmul_q8(float *y, const float *x, const void *W, int in, int out);
 static inline void k3_mmw(float *y, const float *x, const void *W, int wdt,
                           int in, int out)
 {
-    if (wdt == K3_WBF16)     k3_matmul_bf16(y, x, (const uint16_t *)W, in, out);
-    else if (wdt == K3_WI8)  k3_matmul_q8(y, x, W, in, out);
-    else                     k3_matmul(y, x, (const float *)W, in, out);
+    if (wdt == K3_WBF16)       k3_matmul_bf16(y, x, (const uint16_t *)W, in, out);
+    else if (wdt == K3_WQ8_0)  k3_matmul_q8_0(y, x, W, in, out);
+    else if (wdt == K3_WQ4_0)  k3_matmul_q4_0(y, x, W, in, out);
+    else if (wdt == K3_WI8)    k3_matmul_q8(y, x, W, in, out);
+    else                       k3_matmul(y, x, (const float *)W, in, out);
 }
 
 /* Byte stride of one row for a per-row int8 matrix: the f32 scale plus `in` int8 weights.
@@ -318,6 +353,8 @@ static inline void k3_mmw(float *y, const float *x, const void *W, int wdt,
 static inline size_t k3_wsz(int wdt) { return wdt == K3_WBF16 ? 2u : 4u; }
 static inline size_t k3_row_bytes(int wdt, int in)
 {
+    if (wdt == K3_WQ8_0) return (size_t)(in / K3_QK) * 34u;
+    if (wdt == K3_WQ4_0) return (size_t)(in / K3_QK) * 18u;
     return wdt == K3_WI8 ? (size_t)4 + (size_t)in : (size_t)in * k3_wsz(wdt);
 }
 

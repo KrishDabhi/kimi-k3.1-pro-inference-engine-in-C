@@ -335,7 +335,10 @@ void k3_matmul(float *y, const float *x, const float *W, int in, int out)
 /* Decode row r of a tagged matrix with `in` columns into dst[in] floats. */
 static void k3_wrow(float *dst, const void *W, int wdt, int in, int r)
 {
-    if (wdt == K3_WBF16) {
+    if (wdt == K3_WQ8_0 || wdt == K3_WQ4_0) {
+        k3_dequant_blocks(dst, (const unsigned char *)W + (size_t)r * k3_row_bytes(wdt, in),
+                          wdt, in);
+    } else if (wdt == K3_WBF16) {
         const uint16_t *row = (const uint16_t *)W + (size_t)r * in;
         for (int i = 0; i < in; i++) dst[i] = k3_bf16f(row[i]);
     } else if (wdt == K3_WI8) {
@@ -1365,6 +1368,250 @@ void k3_matmul_bf16(float *y, const float *x, const uint16_t *W, int in, int out
 #endif
         for (; i < in; i++) acc = fma((double)k3_bf16f(row[i]), (double)x[i], acc);
         y[o] = (float)acc;
+    }
+}
+
+/* ---------------------------------------------- block-quantised trunk (Q8_0 / Q4_0) ----
+ * See K3_WQ8_0 in k3.h for the formats and the determinism contract.
+ *
+ * Activation: x is quantised ONCE per call to int8 blocks of 32 with an f32 scale
+ * (absmax / 127, round half to even). Per output row and block, the integer dot product
+ * sum(wq * xq) is exact in int32 (32 * 127 * 127 < 2^19); it is scaled by dw * dx and
+ * added to a double accumulator in block order. The AVX2 path differs only in HOW the 32
+ * int8 products are summed, which for integers cannot change the result, so the scalar
+ * and AVX2 builds produce identical bits. */
+
+static __thread int8_t *k3_xq_buf;
+static __thread float  *k3_xs_buf;
+static __thread int     k3_xq_cap;
+
+static void k3_quant_act(const float *x, int in, int8_t **xq_out, float **xs_out)
+{
+    if (in > k3_xq_cap) {
+        free(k3_xq_buf); free(k3_xs_buf);
+        k3_xq_buf = (int8_t *)malloc((size_t)in);
+        k3_xs_buf = (float *)malloc((size_t)(in / K3_QK + 1) * sizeof(float));
+        if (!k3_xq_buf || !k3_xs_buf) k3_fatal_oom("activation quant buffer", (size_t)in * 5);
+        k3_xq_cap = in;
+    }
+    const int nb = in / K3_QK;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * K3_QK;
+        float amax = 0.0f;
+        for (int i = 0; i < K3_QK; i++) { const float a = fabsf(xb[i]); if (a > amax) amax = a; }
+        const float d = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        k3_xs_buf[b] = d;
+        int8_t *q = k3_xq_buf + (size_t)b * K3_QK;
+        for (int i = 0; i < K3_QK; i++) q[i] = (int8_t)lrintf(xb[i] * id);
+    }
+    *xq_out = k3_xq_buf; *xs_out = k3_xs_buf;
+}
+
+#if defined(__AVX2__)
+/* exact horizontal sum of 8 int32 lanes */
+static inline int32_t k3_hsum_i32(__m256i v)
+{
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4e));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xb1));
+    return _mm_cvtsi128_si32(s);
+}
+/* signed int8 x signed int8, 32 lanes -> exact int32 sum. Sign trick as in ggml:
+ * |w| * (x * sign(w)) through maddubs (u8 x s8 -> s16 pairs; 2*127*127 fits s16). */
+static inline int32_t k3_dot32_i8(__m256i w, __m256i xv)
+{
+    const __m256i aw = _mm256_sign_epi8(w, w);
+    const __m256i sx = _mm256_sign_epi8(xv, w);
+    const __m256i p16 = _mm256_maddubs_epi16(aw, sx);
+    return k3_hsum_i32(_mm256_madd_epi16(p16, _mm256_set1_epi16(1)));
+}
+#endif
+
+/* K3_QACT_F32=1: keep the activation in float and dot it with the dequantised weights
+ * (double accumulation, element order). Not a speed path. It exists so a test can check
+ * every quantised tensor, tag and binder decision against a weights-only emulation at
+ * float precision; with int8 activations a 1e-7 input change can flip a rounding, so
+ * that comparison is only good to the quantisation noise. */
+static int k3_qact_f32(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("K3_QACT_F32"); v = (e && *e == '1') ? 1 : 0; }
+    return v;
+}
+
+static void k3_matmul_qblk_f32act(float *y, const float *x, const void *W, int wdt,
+                                  int in, int out)
+{
+    const size_t rowb = k3_row_bytes(wdt, in);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out > 64)
+#endif
+    for (int o = 0; o < out; o++) {
+        float wb[K3_QK];
+        double acc = 0.0;
+        const unsigned char *r = (const unsigned char *)W + (size_t)o * rowb;
+        for (int b = 0; b < in / K3_QK; b++) {
+            k3_dequant_blocks(wb, r + (size_t)b * (rowb / (size_t)(in / K3_QK)), wdt, K3_QK);
+            for (int i = 0; i < K3_QK; i++) acc += (double)wb[i] * (double)x[b * K3_QK + i];
+        }
+        y[o] = (float)acc;
+    }
+}
+
+#if defined(__AVX2__)
+/* Four blocks at once, bit-identical to the one-block loop: the four int32 sums are exact
+ * (hadd of exact int32), each product (double)si * ((double)dw * (double)dx) is the same
+ * IEEE operation lane by lane, and the four products are added to acc in block order. */
+static inline double k3_acc4(double acc, __m256i p0, __m256i p1, __m256i p2, __m256i p3,
+                             const uint16_t dh[4], const float *xs)
+{
+    const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(p0, p1), _mm256_hadd_epi32(p2, p3));
+    const __m128i si = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+    double dw[4];
+    for (int k = 0; k < 4; k++) dw[k] = (double)k3_f16f(dh[k]);
+    const __m256d sc = _mm256_mul_pd(_mm256_loadu_pd(dw), _mm256_cvtps_pd(_mm_loadu_ps(xs)));
+    double pr[4];
+    _mm256_storeu_pd(pr, _mm256_mul_pd(_mm256_cvtepi32_pd(si), sc));
+    acc += pr[0]; acc += pr[1]; acc += pr[2]; acc += pr[3];
+    return acc;
+}
+static inline __m256i k3_madd_i8(__m256i w, __m256i xv)
+{
+    const __m256i p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(xv, w));
+    return _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+}
+static inline __m256i k3_q4_unpack(const unsigned char *qs)
+{
+    const __m128i p = _mm_loadu_si128((const __m128i *)qs);
+    const __m256i v = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(p, 4), p),
+                                       _mm256_set1_epi8(0x0F));
+    return _mm256_sub_epi8(v, _mm256_set1_epi8(8));
+}
+#endif
+
+void k3_matmul_q8_0(float *y, const float *x, const void *W, int in, int out)
+{
+    if (in % K3_QK) k3_fatal_bound("Q8_0 row width % 32", (long)(in % K3_QK), 0);
+    if (k3_qact_f32()) { k3_matmul_qblk_f32act(y, x, W, K3_WQ8_0, in, out); return; }
+    int8_t *xq; float *xs;
+    k3_quant_act(x, in, &xq, &xs);
+    const int nb = in / K3_QK;
+    const size_t rowb = (size_t)nb * 34u;
+    const unsigned char *base = (const unsigned char *)W;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out > 64)
+#endif
+    for (int o = 0; o < out; o++) {
+        const unsigned char *r = base + (size_t)o * rowb;
+        double acc = 0.0;
+        int b = 0;
+#if defined(__AVX2__)
+        for (; b + 3 < nb; b += 4) {
+            const unsigned char *k0 = r + (size_t)b * 34u;
+            uint16_t dh[4]; __m256i pp[4];
+            for (int k = 0; k < 4; k++) {
+                memcpy(&dh[k], k0 + k * 34, 2);
+                pp[k] = k3_madd_i8(_mm256_loadu_si256((const __m256i *)(k0 + k * 34 + 2)),
+                                   _mm256_loadu_si256((const __m256i *)(xq + (size_t)(b + k) * K3_QK)));
+            }
+            acc = k3_acc4(acc, pp[0], pp[1], pp[2], pp[3], dh, xs + b);
+        }
+#endif
+        for (; b < nb; b++) {
+            const unsigned char *blk = r + (size_t)b * 34u;
+            uint16_t dh; memcpy(&dh, blk, 2);
+            const int8_t *wq = (const int8_t *)(blk + 2);
+            const int8_t *q  = xq + (size_t)b * K3_QK;
+            int32_t si;
+#if defined(__AVX2__)
+            si = k3_dot32_i8(_mm256_loadu_si256((const __m256i *)wq),
+                             _mm256_loadu_si256((const __m256i *)q));
+#else
+            si = 0;
+            for (int i = 0; i < K3_QK; i++) si += (int32_t)wq[i] * (int32_t)q[i];
+#endif
+            acc += (double)si * ((double)k3_f16f(dh) * (double)xs[b]);
+        }
+        y[o] = (float)acc;
+    }
+}
+
+void k3_matmul_q4_0(float *y, const float *x, const void *W, int in, int out)
+{
+    if (in % K3_QK) k3_fatal_bound("Q4_0 row width % 32", (long)(in % K3_QK), 0);
+    if (k3_qact_f32()) { k3_matmul_qblk_f32act(y, x, W, K3_WQ4_0, in, out); return; }
+    int8_t *xq; float *xs;
+    k3_quant_act(x, in, &xq, &xs);
+    const int nb = in / K3_QK;
+    const size_t rowb = (size_t)nb * 18u;
+    const unsigned char *base = (const unsigned char *)W;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out > 64)
+#endif
+    for (int o = 0; o < out; o++) {
+        const unsigned char *r = base + (size_t)o * rowb;
+        double acc = 0.0;
+        int b = 0;
+#if defined(__AVX2__)
+        for (; b + 3 < nb; b += 4) {
+            const unsigned char *k0 = r + (size_t)b * 18u;
+            uint16_t dh[4]; __m256i pp[4];
+            for (int k = 0; k < 4; k++) {
+                memcpy(&dh[k], k0 + k * 18, 2);
+                pp[k] = k3_madd_i8(k3_q4_unpack(k0 + k * 18 + 2),
+                                   _mm256_loadu_si256((const __m256i *)(xq + (size_t)(b + k) * K3_QK)));
+            }
+            acc = k3_acc4(acc, pp[0], pp[1], pp[2], pp[3], dh, xs + b);
+        }
+#endif
+        for (; b < nb; b++) {
+            const unsigned char *blk = r + (size_t)b * 18u;
+            uint16_t dh; memcpy(&dh, blk, 2);
+            const unsigned char *qs = blk + 2;
+            const int8_t *q = xq + (size_t)b * K3_QK;
+            int32_t si;
+#if defined(__AVX2__)
+            const __m128i p = _mm_loadu_si128((const __m128i *)qs);
+            __m256i wv = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(p, 4), p),
+                                          _mm256_set1_epi8(0x0F));
+            wv = _mm256_sub_epi8(wv, _mm256_set1_epi8(8));
+            si = k3_dot32_i8(wv, _mm256_loadu_si256((const __m256i *)q));
+#else
+            si = 0;
+            for (int j = 0; j < 16; j++) {
+                si += ((int32_t)(qs[j] & 0x0F) - 8) * (int32_t)q[j];
+                si += ((int32_t)(qs[j] >> 4)   - 8) * (int32_t)q[j + 16];
+            }
+#endif
+            acc += (double)si * ((double)k3_f16f(dh) * (double)xs[b]);
+        }
+        y[o] = (float)acc;
+    }
+}
+
+/* Dequantise n consecutive elements (whole blocks) of a Q8_0 / Q4_0 stream to fp32.
+ * Used by the binder for tensors the engine reads elementwise, and by k3_wrow. */
+void k3_dequant_blocks(float *dst, const void *src, int wdt, int64_t n)
+{
+    const unsigned char *p = (const unsigned char *)src;
+    for (int64_t b = 0; b < n / K3_QK; b++) {
+        uint16_t dh; float *o = dst + b * K3_QK;
+        if (wdt == K3_WQ8_0) {
+            const unsigned char *blk = p + b * 34;
+            memcpy(&dh, blk, 2);
+            const float d = k3_f16f(dh);
+            const int8_t *q = (const int8_t *)(blk + 2);
+            for (int i = 0; i < K3_QK; i++) o[i] = d * (float)q[i];
+        } else {
+            const unsigned char *blk = p + b * 18;
+            memcpy(&dh, blk, 2);
+            const float d = k3_f16f(dh);
+            for (int j = 0; j < 16; j++) {
+                o[j]      = d * (float)((int)(blk[2 + j] & 0x0F) - 8);
+                o[j + 16] = d * (float)((int)(blk[2 + j] >> 4) - 8);
+            }
+        }
     }
 }
 

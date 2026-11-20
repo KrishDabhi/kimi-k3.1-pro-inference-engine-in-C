@@ -53,6 +53,7 @@ REQN_LEAVES = {
     "block_sparse_moe.shared_experts.gate_proj",
     "block_sparse_moe.shared_experts.up_proj",
     "block_sparse_moe.shared_experts.down_proj",
+    "self_attn.indexer.wq_b",            # K3.1 DSA; wk / weights_proj / k_norm stay F32
 }
 REQN_TOP = {"embed_tokens", "lm_head"}
 
@@ -195,9 +196,21 @@ def is_reqn(eng: str, name: str) -> bool:
 
 
 # ---------------------------------------------------------------- build
-def build(seed: int):
+# K3.1: same indexer shape and init recipe as make_k3_oracle.py --k31.
+K31_DSA = {"dsa_layers": [4, 8, 12, 13], "index_num_heads": 8, "index_head_dim": 8,
+           "index_topk": 6}
+
+
+def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = False):
     torch.manual_seed(seed)
-    cfg = tiny_config(moe_intermediate_size=64)
+    kw = dict(moe_intermediate_size=64)
+    if k31:
+        kw["dsa_config"] = dict(K31_DSA)
+    if qdims:
+        # every trunk matrix's input width a multiple of 32, so the whole trunk can be
+        # block-quantised (Q8_0 / Q4_0): f_b_proj reads kda_head_dim
+        kw["kda_head_dim"] = 32
+    cfg = tiny_config(**kw)
     model = K3Model(cfg).to(torch.float32).eval()
     with torch.no_grad():
         for name, p in model.named_parameters():
@@ -208,6 +221,14 @@ def build(seed: int):
             else:
                 p.zero_()
         for layer in model.layers:
+            if gentle:
+                # plain std-0.02 init everywhere: no saturated caps, so the model is not
+                # chaotic and quantised-trunk runs can be compared to an emulation at
+                # float-noise precision (see tests/unit/test_quant_e2e.py)
+                idx = getattr(layer.self_attn, "indexer", None)
+                if idx is not None:
+                    torch.nn.init.normal_(idx.weights_proj.weight, mean=0.3, std=0.1)
+                continue
             mlp = layer.mlp
             experts = list(getattr(mlp, "experts", [])) + [getattr(mlp, "shared", None)]
             for e in experts:
@@ -228,6 +249,15 @@ def build(seed: int):
                 torch.nn.init.normal_(layer.self_attn.q_conv1d.weight, std=0.4)
                 torch.nn.init.normal_(layer.self_attn.k_conv1d.weight, std=0.4)
                 torch.nn.init.normal_(layer.self_attn.v_conv1d.weight, std=0.4)
+            idx = getattr(layer.self_attn, "indexer", None)
+            if idx is not None:
+                torch.nn.init.normal_(idx.k_norm.weight, mean=1.0, std=0.3)
+                torch.nn.init.normal_(idx.k_norm.bias, std=0.3)
+                torch.nn.init.normal_(idx.wq_b.weight, std=0.5)
+                torch.nn.init.normal_(idx.wk.weight, std=0.5)
+                torch.nn.init.normal_(idx.weights_proj.weight, mean=0.3, std=0.1)
+                torch.nn.init.normal_(layer.self_attn.o_proj.weight, std=0.5)
+                torch.nn.init.normal_(layer.self_attn.kv_b_proj.weight, std=0.5)
     return cfg, model
 
 
@@ -236,10 +266,15 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--prompt-ids", default="3,7,11,5,9")
+    ap.add_argument("--k31", action="store_true", help="Kimi K3.1: add the DSA indexer")
+    ap.add_argument("--qdims", action="store_true",
+                    help="dims divisible by 32 everywhere, for quantised-trunk tests")
+    ap.add_argument("--gentle", action="store_true",
+                    help="plain std-0.02 init (non-chaotic), for quantisation comparisons")
     a = ap.parse_args()
 
     os.makedirs(a.out_dir, exist_ok=True)
-    cfg, model = build(a.seed)
+    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle)
     ids = [int(v) for v in a.prompt_ids.split(",") if v != ""]
     print("model: hidden %d, layers %d, vocab %d, experts %d, moe_inter %d" %
           (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size,
@@ -294,6 +329,9 @@ def main():
         "situ_beta": cfg.situ_beta, "situ_linear_beta": cfg.situ_linear_beta,
         "full_attn_layers": cfg.full_attn_layers,
     }
+    if cfg.dsa_config:
+        config["model_type"] = "kimi_k31"
+        config["dsa_config"] = cfg.dsa_config
     with open(os.path.join(a.out_dir, "config.json"), "w") as f:
         json.dump(config, f, indent=1)
 

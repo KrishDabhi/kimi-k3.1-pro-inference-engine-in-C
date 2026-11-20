@@ -32,8 +32,10 @@
 
 /* K3_DT_I8R is the packed trunk's per-row int8 draft format: each row is [f32 scale]
  * [int8 * cols]. It only ever appears in a draft trunk written by tools/int8_trunk.py. */
+/* K3_DT_Q8_0 / K3_DT_Q4_0 are block-quantised trunk matrices written by
+ * tools/quant_trunk.py in ggml's block layouts (see K3_WQ8_0 in k3.h). */
 typedef enum { K3_DT_UNKNOWN = 0, K3_DT_U8, K3_DT_BF16, K3_DT_F16, K3_DT_F32,
-               K3_DT_I8R } K3Dtype;
+               K3_DT_I8R, K3_DT_Q8_0, K3_DT_Q4_0 } K3Dtype;
 
 typedef struct {
     char     *name;
