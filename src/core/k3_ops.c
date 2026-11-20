@@ -301,23 +301,87 @@ void k3_matmul(float *y, const float *x, const float *W, int in, int out)
  *   this function recomputes them all from x on every call. That is what makes decode
  *   O(T^2).
  *
- * WHAT IS CACHED, AND WHY NOT THE COMPRESSED LATENT
- *   The obvious saving is to cache the 576-float compressed latent and re-expand it
- *   through kv_b each step, which is 42x smaller. It is also far slower: kv_b is
- *   24576x512, so re-expanding every cached position costs an O(T) sweep of 12.6M-MAC
- *   matmuls per layer per token. The EXPANDED per-head keys and values are cached
- *   instead: 96 heads x 256 floats = 98,304 B per position per layer, and 2.37 MB per
- *   position across the 24 MLA layers. A 64-token generation is therefore 151 MB of
- *   KV cache, small enough not to affect the memory budget at any preset.
+ * WHAT IS CACHED: THE COMPRESSED LATENT, SERVED ABSORBED
+ *   Per position and MLA layer the cache holds the normed 512-float latent (plus the
+ *   DSA indexer key on K3.1), and the shared 64-float rope slot in ropec. Nothing is
+ *   expanded per head. Attention is computed in the latent space:
  *
- *   The rope slot is cached separately because it is SHARED across heads: 64 values per
- *   position, not per head. Folding it into the per-head block would waste 96x the space
- *   and, worse, invites treating it as per-head somewhere.
+ *     score_h(s) = q_nope_h . (Wk_h c_s) + q_rope_h . r_s
+ *                = (Wk_h^T q_nope_h) . c_s + q_rope_h . r_s       absorbed query
+ *     out_h      = sum_s p_h(s) Wv_h c_s = Wv_h (sum_s p_h(s) c_s) absorbed value
  *
- * kvc == NULL selects the self-contained path, which recomputes all keys and values
- * from x and caches nothing. Both paths must produce identical output; the op fixtures
- * gate the uncached path and tests/unit/k3_model.c gates them against each other.
+ *   where Wk_h / Wv_h are head h's K-nope and V row blocks of kv_b. This is the same
+ *   arithmetic llama.cpp serves K3.1 with (src/models/kimi-k31.cpp, wk_b / wv_b), and it
+ *   is what makes the cache 67.6 KB per position for K3.1 Pro instead of 2.37 MB: a
+ *   16 GB machine can hold 8k positions in 0.55 GB.
+ *
+ * DSA (K3.1)
+ *   With c->dsa_topk > 0 every MLA layer first runs the lightning indexer and attends
+ *   only to the selected keys (llama.cpp kimi-k31.cpp build_dsa_layer):
+ *     iq_h  = idx_q(ql)                    ql = q_a_layernorm(q_a(x)), per head dsa_dim
+ *     k_s   = LayerNorm(idx_k(x_s))        biased, eps dsa_eps, cached per position
+ *     w_h   = idx_w(x) * (dsa_dim*dsa_heads)^-1/2
+ *     I(s)  = sum_h relu(iq_h . k_s) * w_h
+ *   and keeps the dsa_topk visible positions with the largest I(s). When at most
+ *   dsa_topk positions are visible every one is kept, so DSA equals dense MLA there.
+ *   Ties are broken toward the EARLIER position, so selection is a total order and
+ *   cannot depend on thread count or sort implementation.
+ *
+ * kvc == NULL selects the self-contained path, which computes the latents of this call
+ * into scratch and caches nothing. Both paths run the identical per-query arithmetic,
+ * so they agree to the bit; tests/unit/k3_model.c gates that (GATE 1 vs GATE 3/3b).
  */
+
+/* Decode row r of a tagged matrix with `in` columns into dst[in] floats. */
+static void k3_wrow(float *dst, const void *W, int wdt, int in, int r)
+{
+    if (wdt == K3_WBF16) {
+        const uint16_t *row = (const uint16_t *)W + (size_t)r * in;
+        for (int i = 0; i < in; i++) dst[i] = k3_bf16f(row[i]);
+    } else if (wdt == K3_WI8) {
+        const unsigned char *row = (const unsigned char *)W + (size_t)r * k3_row_bytes(wdt, in);
+        float scale; memcpy(&scale, row, 4);
+        const int8_t *q = (const int8_t *)(row + 4);
+        for (int i = 0; i < in; i++) dst[i] = (float)q[i] * scale;
+    } else {
+        memcpy(dst, (const float *)W + (size_t)r * in, (size_t)in * sizeof(float));
+    }
+}
+
+/* Selection key: higher score first, then lower position. A strict total order. */
+static inline int k3_sel_before(float sa, int ia, float sb, int ib)
+{
+    return sa > sb || (sa == sb && ia < ib);
+}
+
+/* Partition (score, pos) pairs so the k best (under k3_sel_before) occupy [0, k).
+ * Deterministic quickselect with median-of-three pivots; the result set is unique
+ * because the order is total. */
+static void k3_select_topk(float *sv, int *iv, int n, int k)
+{
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        /* median of three into mid */
+        #define K3_SWP(a, b) do { float _f = sv[a]; sv[a] = sv[b]; sv[b] = _f; \
+                                  int _i = iv[a]; iv[a] = iv[b]; iv[b] = _i; } while (0)
+        if (k3_sel_before(sv[mid], iv[mid], sv[lo], iv[lo])) K3_SWP(mid, lo);
+        if (k3_sel_before(sv[hi], iv[hi], sv[lo], iv[lo]))   K3_SWP(hi, lo);
+        if (k3_sel_before(sv[hi], iv[hi], sv[mid], iv[mid])) K3_SWP(hi, mid);
+        const float ps = sv[mid]; const int pi = iv[mid];
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (k3_sel_before(sv[i], iv[i], ps, pi)) i++;
+            while (k3_sel_before(ps, pi, sv[j], iv[j])) j--;
+            if (i <= j) { K3_SWP(i, j); i++; j--; }
+        }
+        #undef K3_SWP
+        if (k - 1 <= j) hi = j;
+        else if (k - 1 >= i) lo = i;
+        else break;
+    }
+}
+
 void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
                    int T, float *scratch,
                    float *kvc, float *ropec, int cached, int cap)
@@ -325,93 +389,167 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
     const int E  = c->hidden, H = c->n_heads;
     const int qn = c->qk_nope, qr = c->qk_rope, vh = c->v_head;
     const int qh = qn + qr;                       /* 192: the FULL head width      */
-    const int kvw = c->kv_lora + qr;              /* 576: latent + shared rope slot */
-    const int kvd = qn + vh;                      /* 256: cached width per head    */
-    const float scale = 1.0f / sqrtf((float)qh);  /* :359, over qh not qn           */
+    const int Lr = c->kv_lora;                    /* 512: latent                   */
+    const int kvw = Lr + qr;                      /* 576: latent + shared rope slot */
+    const int kvd = qn + vh;                      /* 256: kv_b rows per head       */
+    const int row = k3_kv_row(c);                 /* cache floats per position     */
+    const int dsa = c->dsa_topk > 0 && w->idx_q != NULL;
+    const int NI = dsa ? c->dsa_heads : 0, ID = dsa ? c->dsa_dim : 0;
+    const float scale = 1.0f / sqrtf((float)qh);  /* over qh not qn                 */
+    if (c->dsa_topk > 0 && !w->idx_q) {
+        fprintf(stderr, "k3_mla: config has a DSA indexer but this layer bound none\n");
+        abort();
+    }
     if (!kvc) cached = 0;
     const int last = cached + T - 1;              /* highest absolute position      */
+    const int nmax = last + 1;
     if (kvc && last >= cap)
         k3_fatal_bound("MLA KV cache position", (long)last, (long)cap - 1);
 
-    /* Scratch layout. Every region below is DISJOINT and must stay so. Overlapping
-     * any two of them can appear to work, aliasing the gate buffer onto q, say, is
-     * safe only while H*vh < H*qh holds, but that is an accident of the released
-     * dimensions, not an invariant, and it breaks silently the moment v_head grows.
-     * Size the buffer with k3_mla_scratch_cached(); do not compute it by hand. */
-    float *q    = scratch;                          /* [T][H][qh]     */
-    float *ct   = q    + (size_t)T * H * qh;        /* [kvw] transient, one token */
-    float *ql   = ct   + (size_t)kvw;               /* [q_lora]       */
-    float *acc  = ql   + (size_t)c->q_lora;         /* [H][vh]        */
-    float *gbuf = acc  + (size_t)H * vh;            /* [H][vh] gate   */
-    float *sc   = gbuf + (size_t)H * vh;            /* [H][last+1] scores, one row per head */
-    /* Without a cache the keys/values live in scratch and cover only this call. */
-    float *kvs  = sc   + (size_t)H * (last + 1);    /* [T][H][kvd]    */
-    float *rps  = kvs  + (kvc ? 0 : (size_t)T * H * kvd);   /* [T][qr] */
+    /* Scratch layout. Every region is DISJOINT; size with k3_mla_scratch_cached(). */
+    float *q    = scratch;                          /* [T][H][qh]          */
+    float *ct   = q    + (size_t)T * H * qh;        /* [kvw] one token     */
+    float *ql   = ct   + (size_t)kvw;               /* [T][q_lora]         */
+    float *iq   = ql   + (size_t)T * c->q_lora;     /* [T][NI][ID]         */
+    float *iw   = iq   + (size_t)T * NI * ID;       /* [T][NI]             */
+    float *qlat = iw   + (size_t)T * NI;            /* [H][Lr] absorbed q  */
+    float *olat = qlat + (size_t)H * Lr;            /* [H][Lr] latent out  */
+    float *rbuf = olat + (size_t)H * Lr;            /* [H][Lr] row decode  */
+    float *acc  = rbuf + (size_t)H * Lr;            /* [H][vh]             */
+    float *gbuf = acc  + (size_t)H * vh;            /* [H][vh] gate        */
+    float *sc   = gbuf + (size_t)H * vh;            /* [H][nmax] scores    */
+    float *isv  = sc   + (size_t)H * nmax;          /* [nmax] index score  */
+    int   *iiv  = (int *)(isv + nmax);              /* [nmax] index pos    */
+    int   *sel  = iiv + nmax;                       /* [nmax] selected pos */
+    float *kvs  = (float *)(sel + nmax);            /* [T][row] uncached   */
+    float *rps  = kvs  + (kvc ? 0 : (size_t)T * row);   /* [T][qr]   */
 
-    #define K3_KV_AT(p)   (kvc   ? kvc   + (size_t)(p) * H * kvd : kvs + (size_t)(p) * H * kvd)
-    #define K3_ROPE_AT(p) (ropec ? ropec + (size_t)(p) * qr      : rps + (size_t)(p) * qr)
+    #define K3_KV_AT(p)   (kvc   ? kvc   + (size_t)(p) * row : kvs + (size_t)(p) * row)
+    #define K3_ROPE_AT(p) (ropec ? ropec + (size_t)(p) * qr  : rps + (size_t)(p) * qr)
 
     /* ---- per-token projections ---- */
     for (int t = 0; t < T; t++) {
         const int p = cached + t;
         const float *xt = x + (size_t)t * E;
-        k3_mmw(ql, xt, w->q_a, w->wdt, E, c->q_lora);
-        k3_rmsnorm(ql, ql, w->q_a_norm, c->q_lora, c->rms_eps);
-        k3_mmw(q + (size_t)t * H * qh, ql, w->q_b, w->wdt, c->q_lora, H * qh);
+        float *qlt = ql + (size_t)t * c->q_lora;
+        k3_mmw(qlt, xt, w->q_a, w->wdt, E, c->q_lora);
+        k3_rmsnorm(qlt, qlt, w->q_a_norm, c->q_lora, c->rms_eps);
+        k3_mmw(q + (size_t)t * H * qh, qlt, w->q_b, w->wdt, c->q_lora, H * qh);
 
         /* ONE projection emits the compressed latent AND the shared rope slot */
         k3_mmw(ct, xt, w->kv_a, w->wdt, E, kvw);
         /* the norm covers the latent only, never the rope slot */
-        k3_rmsnorm(ct, ct, w->kv_a_norm, c->kv_lora, c->rms_eps);
-        memcpy(K3_ROPE_AT(p), ct + c->kv_lora, (size_t)qr * sizeof(float));
-        k3_mmw(K3_KV_AT(p), ct, w->kv_b, w->wdt, c->kv_lora, H * kvd);
+        k3_rmsnorm(ct, ct, w->kv_a_norm, Lr, c->rms_eps);
+        memcpy(K3_KV_AT(p), ct, (size_t)Lr * sizeof(float));
+        memcpy(K3_ROPE_AT(p), ct + Lr, (size_t)qr * sizeof(float));
+
+        if (dsa) {
+            /* indexer query from the normed q latent, key and head weights from x */
+            k3_mmw(iq + (size_t)t * NI * ID, qlt, w->idx_q, w->wdt, c->q_lora, NI * ID);
+            float *kk = K3_KV_AT(p) + Lr;
+            k3_matmul(kk, xt, w->idx_k, E, ID);
+            double mu = 0.0, var = 0.0;
+            for (int i = 0; i < ID; i++) mu += kk[i];
+            mu /= ID;
+            for (int i = 0; i < ID; i++) { const double d = kk[i] - mu; var += d * d; }
+            var /= ID;
+            const double inv = 1.0 / sqrt(var + (double)c->dsa_eps);
+            for (int i = 0; i < ID; i++)
+                kk[i] = (float)((kk[i] - mu) * inv) * w->idx_kn_w[i] + w->idx_kn_b[i];
+            float *iwt = iw + (size_t)t * NI;
+            k3_matmul(iwt, xt, w->idx_w, E, NI);
+            const float ws = 1.0f / sqrtf((float)(ID * NI));
+            for (int h = 0; h < NI; h++) iwt[h] *= ws;
+        }
     }
 
-    /* ---- attention, per head, causal ----
-     *
-     * The heads run in parallel. This loop used to be the only serial O(T^2) work in
-     * the engine: a 21k-token prefill is ~1.6e14 multiply-adds across the 24 MLA
-     * layers, and all of them ran on one core. Parallel over heads
-     * changes nothing about the result, to the bit: a head reads only shared keys and
-     * values, writes only its own score row and its own vh slice of acc, and every
-     * reduction inside it runs in exactly the serial order (scores over s, the max,
-     * the exp sum z in double, the weighted sum). No value crosses between heads until
-     * the gate and o_proj below, which stay serial. One score row per head is what the
-     * H * (last+1) scratch term in k3_mla_scratch_cached pays for. */
+    /* ---- attention, per query ---- */
     for (int t = 0; t < T; t++) {
         const int p = cached + t;
+        int nsel = p + 1;
+
+        /* 1. which positions this query may attend to */
+        if (dsa && p + 1 > c->dsa_topk) {
+            const float *iqt = iq + (size_t)t * NI * ID;
+            const float *iwt = iw + (size_t)t * NI;
+#ifdef _OPENMP
+#           pragma omp parallel for schedule(static)
+#endif
+            for (int s = 0; s <= p; s++) {
+                const float *ks = K3_KV_AT(s) + Lr;
+                double I = 0.0;
+                for (int h = 0; h < NI; h++) {
+                    const float *qh_ = iqt + (size_t)h * ID;
+                    double d = 0.0;
+                    for (int i = 0; i < ID; i++) d += (double)qh_[i] * (double)ks[i];
+                    if (d > 0.0) I += d * (double)iwt[h];
+                }
+                isv[s] = (float)I; iiv[s] = s;
+            }
+            k3_select_topk(isv, iiv, p + 1, c->dsa_topk);
+            nsel = c->dsa_topk;
+            /* attend in ascending position order, exactly like the dense path */
+            memset(sel, 0, (size_t)(p + 1) * sizeof(int));
+            for (int j = 0; j < nsel; j++) sel[iiv[j]] = 1;
+            int m = 0;
+            for (int s = 0; s <= p; s++) if (sel[s]) sel[m++] = s;
+        } else {
+            for (int s = 0; s <= p; s++) sel[s] = s;
+        }
+
+        /* 2. absorbed attention, heads in parallel. A head reads shared latents and
+         * writes only its own qlat/olat/rbuf/score row/acc slice. */
 #ifdef _OPENMP
 #       pragma omp parallel for schedule(static)
 #endif
         for (int h = 0; h < H; h++) {
             const float *qt = q + ((size_t)t * H + h) * qh;
-            float *sch = sc + (size_t)h * (last + 1);     /* this head's scores only */
+            float *ql_h = qlat + (size_t)h * Lr;
+            float *ol_h = olat + (size_t)h * Lr;
+            float *rb_h = rbuf + (size_t)h * Lr;
+            float *sch  = sc   + (size_t)h * nmax;
+
+            /* qlat = Wk_h^T q_nope, rows in ascending order */
+            for (int j = 0; j < Lr; j++) ql_h[j] = 0.0f;
+            for (int i = 0; i < qn; i++) {
+                k3_wrow(rb_h, w->kv_b, w->wdt, Lr, h * kvd + i);
+                const float qi = qt[i];
+                for (int j = 0; j < Lr; j++) ql_h[j] += qi * rb_h[j];
+            }
+
             float m = -INFINITY;
-            for (int s = 0; s <= p; s++) {                 /* causal: s <= p */
-                const float *ks = K3_KV_AT(s) + (size_t)h * kvd;
-                const float *kr = K3_ROPE_AT(s);           /* shared slot */
+            for (int j = 0; j < nsel; j++) {
+                const int s = sel[j];
+                const float *cs = K3_KV_AT(s);
+                const float *kr = K3_ROPE_AT(s);           /* shared, unrotated */
                 double d = 0.0;
-                for (int i = 0; i < qn; i++) d += (double)qt[i] * (double)ks[i];
-                /* the rope slot is UNROTATED but still scored, and the SAME 64
-                 * values serve every head. Dropping this term is the silent bug. */
+                for (int i = 0; i < Lr; i++) d += (double)ql_h[i] * (double)cs[i];
                 for (int i = 0; i < qr; i++) d += (double)qt[qn + i] * (double)kr[i];
-                sch[s] = (float)d * scale;
-                if (sch[s] > m) m = sch[s];
+                sch[j] = (float)d * scale;
+                if (sch[j] > m) m = sch[j];
             }
             double z = 0.0;
-            for (int s = 0; s <= p; s++) { sch[s] = expf(sch[s] - m); z += sch[s]; }
+            for (int j = 0; j < nsel; j++) { sch[j] = expf(sch[j] - m); z += sch[j]; }
 
+            for (int i = 0; i < Lr; i++) ol_h[i] = 0.0f;
+            for (int j = 0; j < nsel; j++) {
+                const float pr = (float)(sch[j] / z);
+                const float *cs = K3_KV_AT(sel[j]);
+                for (int i = 0; i < Lr; i++) ol_h[i] += pr * cs[i];
+            }
+
+            /* out_h = Wv_h olat */
             float *o = acc + (size_t)h * vh;
-            for (int j = 0; j < vh; j++) o[j] = 0.0f;
-            for (int s = 0; s <= p; s++) {
-                const float pr = (float)(sch[s] / z);
-                const float *vs = K3_KV_AT(s) + (size_t)h * kvd + qn;
-                for (int j = 0; j < vh; j++) o[j] += pr * vs[j];
+            for (int jv = 0; jv < vh; jv++) {
+                k3_wrow(rb_h, w->kv_b, w->wdt, Lr, h * kvd + qn + jv);
+                double d = 0.0;
+                for (int i = 0; i < Lr; i++) d += (double)rb_h[i] * (double)ol_h[i];
+                o[jv] = (float)d;
             }
         }
 
         /* ---- output gate then projection. Gate BEFORE o_proj, and no norm on it,
-         * unlike KDA which norms first. :470-473 ---- */
+         * unlike KDA which norms first. ---- */
         if (w->g) {
             k3_mmw(gbuf, x + (size_t)t * E, w->g, w->wdt, E, H * vh);
             for (int i = 0; i < H * vh; i++)
@@ -533,13 +671,17 @@ void k3_attn_res(float *out, const float *src, const float *fold,
 size_t k3_mla_scratch_cached(const K3Cfg *c, int T, int cap, int cached_mode)
 {
     const int H = c->n_heads, qh = c->qk_nope + c->qk_rope, vh = c->v_head;
-    const size_t kvd = (size_t)(c->qk_nope + vh);
-    size_t n = (size_t)T * H * qh                      /* q            */
-             + (size_t)(c->kv_lora + c->qk_rope)       /* ct transient */
-             + (size_t)c->q_lora
-             + (size_t)2 * H * vh                      /* acc, gbuf    */
-             + (size_t)H * (cap > T ? cap : T);        /* scores, a row per head */
-    if (!cached_mode) n += (size_t)T * H * kvd + (size_t)T * c->qk_rope;
+    const int NI = c->dsa_topk > 0 ? c->dsa_heads : 0, ID = c->dsa_topk > 0 ? c->dsa_dim : 0;
+    const size_t nmax = (size_t)(cap > T ? cap : T);
+    size_t n = (size_t)T * H * qh                      /* q              */
+             + (size_t)(c->kv_lora + c->qk_rope)       /* ct transient   */
+             + (size_t)T * c->q_lora                   /* ql per token   */
+             + (size_t)T * NI * ID + (size_t)T * NI    /* iq, iw         */
+             + (size_t)3 * H * c->kv_lora              /* qlat, olat, rbuf */
+             + (size_t)2 * H * vh                      /* acc, gbuf      */
+             + (size_t)H * nmax                        /* scores         */
+             + (size_t)3 * nmax;                       /* isv, iiv, sel  */
+    if (!cached_mode) n += (size_t)T * k3_kv_row(c) + (size_t)T * c->qk_rope;
     return n;
 }
 

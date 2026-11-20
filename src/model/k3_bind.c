@@ -195,6 +195,21 @@ static void plan_layer(Plan *p, const K3Cfg *c, int L, K3LayerBind *b, int is_ml
         if (c->mla_out_gate)
             reqn(p, &b->mla.g, (int64_t)c->n_heads * c->v_head * H,
                  PRE "layers.%d.self_attn.g_proj.weight", L);
+        /* K3.1 DSA lightning indexer. Names as in the released checkpoint (see
+         * vllm/models/kimi_k3/nvidia/dsa.py and llama.cpp gguf-py tensor_mapping.py).
+         * wq_b is a real matrix and follows the layer's dtype; wk, weights_proj and the
+         * biased LayerNorm are small and bound WIDE so an fp32 weights_proj in the
+         * checkpoint cannot demote the whole layer to fp32. */
+        if (c->dsa_topk > 0) {
+            const int64_t ni = c->dsa_heads, id = c->dsa_dim;
+            reqn(p, &b->mla.idx_q, ni * id * c->q_lora,
+                 PRE "layers.%d.self_attn.indexer.wq_b.weight", L);
+            reqw(p, &b->mla.idx_k, id * H, -1, PRE "layers.%d.self_attn.indexer.wk.weight", L);
+            reqw(p, &b->mla.idx_w, ni * H, -1,
+                 PRE "layers.%d.self_attn.indexer.weights_proj.weight", L);
+            reqw(p, &b->mla.idx_kn_w, id, -1, PRE "layers.%d.self_attn.indexer.k_norm.weight", L);
+            reqw(p, &b->mla.idx_kn_b, id, -1, PRE "layers.%d.self_attn.indexer.k_norm.bias", L);
+        }
     } else {
         reqn(p, &b->kda.q, P * H, PRE "layers.%d.self_attn.q_proj.weight", L);
         reqn(p, &b->kda.k, P * H, PRE "layers.%d.self_attn.k_proj.weight", L);

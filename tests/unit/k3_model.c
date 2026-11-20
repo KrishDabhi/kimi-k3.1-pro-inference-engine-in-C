@@ -135,6 +135,15 @@ static int model_bind(Model *m, Store *s, const K3Cfg *c)
             w->o         = W(s, "layers_%d_self_attn_o_proj_weight", L);
             w->g         = W(s, "layers_%d_self_attn_g_proj_weight", L);
             if (!w->q_a || !w->kv_b || !w->o) return 0;
+            if (c->dsa_topk > 0) {   /* K3.1 lightning indexer */
+                w->idx_q    = W(s, "layers_%d_self_attn_indexer_wq_b_weight", L);
+                w->idx_k    = W(s, "layers_%d_self_attn_indexer_wk_weight", L);
+                w->idx_w    = W(s, "layers_%d_self_attn_indexer_weights_proj_weight", L);
+                w->idx_kn_w = W(s, "layers_%d_self_attn_indexer_k_norm_weight", L);
+                w->idx_kn_b = W(s, "layers_%d_self_attn_indexer_k_norm_bias", L);
+                if (!w->idx_q || !w->idx_k || !w->idx_w || !w->idx_kn_w || !w->idx_kn_b)
+                    return 0;
+            }
             lw->mla = w;
         } else {
             K3KdaW *w = &m->kda[L];
@@ -357,6 +366,27 @@ int main(int argc, char **argv)
     }
     printf("GATE 1  teacher forcing : %d/%d positions match tf_pred\n", tf_all, T);
     printf("        generated span  : %d/%d  <- must be exact\n", tf_gen_ok, tf_gen);
+    /* GATE 1c: the logits themselves. Argmax equality alone cannot see a change that
+     * moves logits without flipping a winner: on the K3.1 fixture, attending densely
+     * instead of through the DSA top-k keeps some argmaxes and moves logits by up to
+     * 0.7. ref_k3.json stores the first 8 logits per position rounded to 1e-6; C vs
+     * PyTorch differ by ~1e-5 from reduction order, so 1e-3 separates the two cleanly. */
+    int logit_ok = 1;
+    {
+        jval *jl = json_get(ref, "logits_head");
+        double worst = 0.0;
+        if (!jl || jl->t != J_ARR || jl->len != T) logit_ok = 0;
+        for (int i = 0; logit_ok && i < T; i++) {
+            jval *row = jl->kids[i];
+            for (int j = 0; j < row->len && j < c.vocab; j++) {
+                const double d = fabs((double)lg[(size_t)i * c.vocab + j] - row->kids[j]->num);
+                if (d > worst) worst = d;
+            }
+        }
+        if (worst > 1e-3) logit_ok = 0;
+        printf("GATE 1c logits          : max |C - ref| = %.2e over %d x 8  %s\n",
+               worst, T, logit_ok ? "PASS" : "FAIL (> 1e-3)");
+    }
 
     /* Full recompute never returns to a layer after its whole sequence has finished, so
      * its KDA matrix and ShortConv history have no lifetime beyond that layer. The CLI's
@@ -400,8 +430,7 @@ int main(int argc, char **argv)
      * happens, not what is computed, so anything other than an exact match is a bug in
      * the state carrying, and that is exactly the failure this gate exists to catch. */
     {
-        const int H = c.n_heads, kvd = c.qk_nope + c.v_head;
-        const size_t kvper  = (size_t)T * H * kvd;      /* per layer */
+        const size_t kvper  = (size_t)T * k3_kv_row(&c);  /* per layer */
         const size_t rpper  = (size_t)T * c.qk_rope;
         float *kvc = (float *)calloc(kvper * (size_t)c.n_layers, sizeof(float));
         float *rpc = (float *)calloc(rpper * (size_t)c.n_layers, sizeof(float));
@@ -489,7 +518,7 @@ int main(int argc, char **argv)
         free(kvc); free(rpc); free(sc_i); free(h_i); free(br_i); free(ks_i); free(lg_i); free(gi);
     }
 
-    const int pass = (tf_gen_ok == tf_gen) && reuse_ok && (gok == T - np);
+    const int pass = (tf_gen_ok == tf_gen) && reuse_ok && logit_ok && (gok == T - np);
     printf("\nVERDICT: %s\n", pass ? "ENGINE MATCHES THE REFERENCE EXACTLY"
                                    : "MISMATCH, see the counts above");
     if (!pass) {

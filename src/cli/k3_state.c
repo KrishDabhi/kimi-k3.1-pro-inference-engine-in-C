@@ -24,7 +24,7 @@ void k3_state_geom(const K3Cfg *c, int64_t *kper, int64_t *kvpp, int64_t *ropepp
 {
     const int64_t P = (int64_t)c->kda_heads * c->kda_head_dim;
     *kper   = P * c->kda_head_dim + 3 * P * (c->conv_k - 1);
-    *kvpp   = (int64_t)c->n_heads * (c->qk_nope + c->v_head);
+    *kvpp   = (int64_t)k3_kv_row(c);
     *ropepp = c->qk_rope;
 }
 

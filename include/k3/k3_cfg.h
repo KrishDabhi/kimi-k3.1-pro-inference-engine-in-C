@@ -187,6 +187,55 @@ static inline int k3_cfg_load(K3Cfg *c, int *fa, int fa_max, jval *root, const c
         c->full_attn = fa;
     }
 
+    /* DSA (Kimi K3.1). The block is optional because Kimi K3 has none, but it is never
+     * defaulted INTO existence and its fields are never defaulted once it exists:
+     *   - released shape: text_config.dsa_config { dsa_layers, index_num_heads,
+     *     index_head_dim, index_topk[, index_norm_eps] }
+     *   - fixture shape:  the same dsa_config object at the top level
+     * A K3.1 checkpoint (model_type "kimi_k31") without dsa_config is refused, because
+     * running it as K3 would attend densely and silently produce a different model. */
+    {
+        jval *dsa = k3cfg_find(&s, "dsa_config", NULL);
+        jval *mt  = k3cfg_find(&s, "model_type", NULL);
+        const int is_k31 = mt && mt->t == J_STR && mt->str && strcmp(mt->str, "kimi_k31") == 0;
+        if (dsa && dsa->t == J_OBJ) {
+            jval *v;
+            if ((v = json_get(dsa, "index_num_heads")) && v->t == J_NUM) c->dsa_heads = (int)v->num;
+            else k3cfg_miss(&s, "dsa_config.index_num_heads");
+            if ((v = json_get(dsa, "index_head_dim")) && v->t == J_NUM)  c->dsa_dim = (int)v->num;
+            else k3cfg_miss(&s, "dsa_config.index_head_dim");
+            if ((v = json_get(dsa, "index_topk")) && v->t == J_NUM)      c->dsa_topk = (int)v->num;
+            else k3cfg_miss(&s, "dsa_config.index_topk");
+            /* The released config declares no separate indexer eps; llama.cpp's
+             * converter (conversion/kimi_k3.py, KimiK31Model) uses rms_norm_eps in that
+             * case. This is the one documented fallback in this file. */
+            if ((v = json_get(dsa, "index_norm_eps")) && v->t == J_NUM)  c->dsa_eps = (float)v->num;
+            else c->dsa_eps = c->rms_eps;
+            jval *dl = json_get(dsa, "dsa_layers");
+            if (!dl || dl->t != J_ARR) {
+                k3cfg_miss(&s, "dsa_config.dsa_layers");
+            } else if (fal && fal->t == J_ARR) {
+                /* every full-attention layer must own an indexer, and nothing else may */
+                int same = dl->len == fal->len;
+                for (int i = 0; same && i < dl->len; i++) {
+                    int found = 0;
+                    for (int j = 0; j < fal->len; j++)
+                        if (dl->kids[i]->t == J_NUM && fal->kids[j]->t == J_NUM
+                            && (int)dl->kids[i]->num == (int)fal->kids[j]->num) found = 1;
+                    same = found;
+                }
+                if (!same) {
+                    fprintf(stderr, "k3_cfg: %s dsa_layers differs from full_attn_layers; "
+                                    "this engine runs an indexer on every full-attention "
+                                    "layer and on no other\n", whence);
+                    return 0;
+                }
+            }
+        } else if (is_k31) {
+            k3cfg_miss(&s, "dsa_config (model_type is kimi_k31)");
+        }
+    }
+
     if (s.nmissing) {
         fprintf(stderr, "k3_cfg: %s is missing %d required field(s):\n", whence, s.nmissing);
         int shown = s.nmissing;

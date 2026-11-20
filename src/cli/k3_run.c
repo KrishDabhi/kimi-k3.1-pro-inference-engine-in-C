@@ -567,7 +567,7 @@ static int forward(Weights *w, const K3Cfg *c, K3Cache *cache, const int *ids, i
             memset(layer_state, 0, kper * sizeof(float));
         const long drops_before = k3_expert_drops;
         if (w->kvc && w->mla_slot[L] >= 0) {
-            const size_t kvper = (size_t)w->kv_cap * c->n_heads * (c->qk_nope + c->v_head);
+            const size_t kvper = (size_t)w->kv_cap * k3_kv_row(c);
             const size_t rpper = (size_t)w->kv_cap * c->qk_rope;
             const int mi = w->mla_slot[L];
             k3_decoder_layer_inc(h, br, &nb, &w->lay[L].lay, c, L, T,
@@ -679,7 +679,7 @@ static int chat_resize(int want, int *tmax, int nl, int maxb, size_t kper,
     float *ns = (float *)malloc(sc_need * sizeof(*ns));
     int *nq = (int *)malloc((size_t)(want + 8) * sizeof(*nq));
     float *nk = NULL, *nr = NULL;
-    const size_t kvrow = (size_t)c->n_heads * (c->qk_nope + c->v_head);
+    const size_t kvrow = (size_t)k3_kv_row(c);
     const size_t kvper = (size_t)want * kvrow;
     const size_t rpper = (size_t)want * c->qk_rope;
     if (w->kvc) {
@@ -730,7 +730,7 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
             return 1;
         }
         if (incremental) {
-            const double kv_need = (double)need * K3_KV_BYTES_PER_POS;
+            const double kv_need = (double)need * k3_kv_bytes_per_pos(c);
             K3MemAvail mp;
             const double avail = mem_available_bytes(&mp);
             if (mp.malformed) return 1;
@@ -760,7 +760,7 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
         if (base == 0) {
             memset(ks, 0, kper * (size_t)nl * sizeof(*ks));
             if (incremental) {
-                const size_t kvper = (size_t)w->kv_cap * c->n_heads * (c->qk_nope + c->v_head);
+                const size_t kvper = (size_t)w->kv_cap * k3_kv_row(c);
                 const size_t rpper = (size_t)w->kv_cap * c->qk_rope;
                 memset(w->kvc, 0, kvper * (size_t)w->n_mla * sizeof(*w->kvc));
                 memset(w->ropec, 0, rpper * (size_t)w->n_mla * sizeof(*w->ropec));
@@ -1445,7 +1445,7 @@ int main(int argc, char **argv)
      * than letting a long prompt get 40 minutes into a run and then be OOM-killed. Only
      * incremental decode allocates the KV cache; full recompute carries no cache. */
     if (incremental) {
-        const double kv_need = (double)(np + gen + 1) * K3_KV_BYTES_PER_POS;
+        const double kv_need = (double)(np + gen + 1) * k3_kv_bytes_per_pos(&c);
         K3MemAvail mp;
         const double avail   = mem_available_bytes(&mp);
         if (mp.malformed) return 2;
@@ -1453,7 +1453,7 @@ int main(int argc, char **argv)
         human(kv_need, kb, sizeof kb);
         human(avail, ab, sizeof ab);
         printf("  KV cache : %s for %d positions (%.2f MB/position)\n",
-               kb, np + gen + 1, K3_KV_BYTES_PER_POS / 1e6);
+               kb, np + gen + 1, k3_kv_bytes_per_pos(&c) / 1e6);
         if (mp.known && kv_need > avail * 0.9) {
             fprintf(stderr,
                 "\nREFUSING: the KV cache for %d positions needs %s but only %s is\n"
@@ -1530,14 +1530,14 @@ int main(int argc, char **argv)
                               + (double)k3_layer_scratch(&c, Tm) + (double)c.vocab) * 4;
         /* The KV cache MUST be in this total: it is the only term that grows with
          * context, so a guard that omits it is blind to the one thing it exists to
-         * catch. k3_mla_cached stores expanded per-head k and v plus the shared rope
-         * slot, in fp32, across all 24 MLA layers -- 2.37 MB per position, so a
-         * 4096-token prompt alone is 9.7 GB. */
+         * catch. k3_mla_cached stores the normed latent (+ the DSA indexer key on
+         * K3.1) and the shared rope slot, in fp32, across all 24 MLA layers:
+         * 55.3 KB per position on K3, 67.6 KB on K3.1 Pro (k3_kv_row). */
         int n_mla = 0;
         for (int L = 0; L < c.n_layers; L++) if (k3_is_mla(&c, L)) n_mla++;
         const double w_kv = incremental
             ? (double)Tm * n_mla
-              * ((double)c.n_heads * (c.qk_nope + c.v_head) + c.qk_rope) * 4
+              * ((double)k3_kv_row(&c) + c.qk_rope) * 4
             : 0.0;
         const double need_b = w_trunk + w_model + w_cache + w_state + w_buf + w_kv;
         K3MemAvail mp;
@@ -1724,7 +1724,7 @@ int main(int argc, char **argv)
         for (int L = 0; L < NL; L++)
             w.mla_slot[L] = k3_is_mla(&c, L) ? w.n_mla++ : -1;
         w.kv_cap = Tmax;
-        const size_t kvper = (size_t)w.kv_cap * c.n_heads * (c.qk_nope + c.v_head);
+        const size_t kvper = (size_t)w.kv_cap * k3_kv_row(&c);
         const size_t rpper = (size_t)w.kv_cap * c.qk_rope;
         const double kvb = (double)(kvper + rpper) * w.n_mla * sizeof(float);
         human(kvb, b1, sizeof b1);
@@ -1823,7 +1823,7 @@ int main(int argc, char **argv)
             dw.lay = (K3LayerBind *)calloc((size_t)NL, sizeof(K3LayerBind));
             dks   = (float *)calloc(kper_f * (size_t)w.n_bound, sizeof(float));
             dsnap = (float *)malloc(kper_f * (size_t)w.n_bound * sizeof(float));
-            const size_t kvperd = (size_t)w.kv_cap * c.n_heads * (c.qk_nope + c.v_head);
+            const size_t kvperd = (size_t)w.kv_cap * k3_kv_row(&c);
             const size_t rpperd = (size_t)w.kv_cap * c.qk_rope;
             dw.kvc   = (float *)calloc(kvperd * (size_t)w.n_mla, sizeof(float));
             dw.ropec = (float *)calloc(rpperd * (size_t)w.n_mla, sizeof(float));

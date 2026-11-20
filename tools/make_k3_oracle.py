@@ -57,9 +57,17 @@ from _paths import FIXTURES as FIX
 os.makedirs(FIX, exist_ok=True)
 
 
-def build(seed: int = 1234):
+# Kimi K3.1 tiny oracle: the K3 tiny model plus a lightning indexer on every MLA layer.
+# index_topk 6 against a 32-token sequence means every query past position 5 PRUNES, so
+# an engine that attends densely, scores with the wrong weights, forgets the LayerNorm
+# bias, or picks the wrong k fails the token comparison.
+K31_DSA = {"dsa_layers": [4, 8, 12, 13], "index_num_heads": 8, "index_head_dim": 8,
+           "index_topk": 6}
+
+
+def build(seed: int = 1234, k31: bool = False):
     torch.manual_seed(seed)
-    cfg = tiny_config()
+    cfg = tiny_config(dsa_config=dict(K31_DSA)) if k31 else tiny_config()
     model = K3Model(cfg).to(torch.float32).eval()
 
     with torch.no_grad():
@@ -100,6 +108,21 @@ def build(seed: int = 1234):
                 torch.nn.init.normal_(layer.self_attn.q_conv1d.weight, std=0.4)
                 torch.nn.init.normal_(layer.self_attn.k_conv1d.weight, std=0.4)
                 torch.nn.init.normal_(layer.self_attn.v_conv1d.weight, std=0.4)
+            # Indexer: a non-trivial LayerNorm gain AND bias, and query/key scales that
+            # make I(t,s) spread far beyond float noise, so the top-k is decided by the
+            # model and not by rounding.
+            idx = getattr(layer.self_attn, "indexer", None)
+            if idx is not None:
+                torch.nn.init.normal_(idx.k_norm.weight, mean=1.0, std=0.3)
+                torch.nn.init.normal_(idx.k_norm.bias, std=0.3)
+                torch.nn.init.normal_(idx.wq_b.weight, std=0.5)
+                torch.nn.init.normal_(idx.wk.weight, std=0.5)
+                torch.nn.init.normal_(idx.weights_proj.weight, mean=0.3, std=0.1)
+                # Make attention matter: at the default 0.02 the MLA output is so small
+                # that dense and DSA give the same argmax tokens and a token-only gate
+                # cannot tell them apart. At 0.5, DSA vs dense changes 14 of 32 argmaxes.
+                torch.nn.init.normal_(layer.self_attn.o_proj.weight, std=0.5)
+                torch.nn.init.normal_(layer.self_attn.kv_b_proj.weight, std=0.5)
     return cfg, model
 
 
@@ -111,9 +134,11 @@ def main():
     ap.add_argument("--new", type=int, default=20)
     ap.add_argument("--out", default=os.path.join(FIX, "ref_k3.json"))
     ap.add_argument("--save-weights", default=os.path.join(FIX, "tiny_k3.pt"))
+    ap.add_argument("--k31", action="store_true",
+                    help="emit the Kimi K3.1 (DSA) tiny oracle instead of K3")
     a = ap.parse_args()
 
-    cfg, model = build(a.seed)
+    cfg, model = build(a.seed, a.k31)
     torch.manual_seed(a.seed + 1)
     prompt = torch.randint(0, cfg.vocab_size, (1, a.prompt_len))
 
@@ -121,12 +146,28 @@ def main():
     logits, _ = model.forward(full)                          # ONE teacher-forced pass
     tf_pred = logits.argmax(-1)
 
+    if a.k31:
+        # Every pruning decision of the teacher-forced pass must be decided by a score
+        # gap far above float noise, or a correct C engine could legitimately pick a
+        # different key than torch. Refuse the seed rather than ship a flaky fixture.
+        gaps = [l.self_attn.last_topk_gap for l in model.layers
+                if getattr(l.self_attn, "indexer", None) is not None]
+        gaps = [g for g in gaps if g is not None]
+        if not gaps:
+            raise SystemExit("k31 oracle: no query pruned; raise the length or lower index_topk")
+        print("k31 oracle: %d DSA layers prune; smallest top-k boundary gap %.3e"
+              % (len(gaps), min(gaps)))
+        if min(gaps) < 1e-3:
+            raise SystemExit("k31 oracle: boundary gap %.3e is too close to float noise; "
+                             "use another --seed" % min(gaps))
+
     ref = {
         "note": "Reference fixture for a pure-C Kimi K3 engine. Produced by k3_ref.py, "
                 "a plain-PyTorch reimplementation of modeling_kimi_linear.py. "
                 "tf_pred[i] predicts full_ids[i+1].",
         "seed": a.seed,
-        "config": {k: v for k, v in cfg.__dict__.items()},
+        "config": dict({k: v for k, v in cfg.__dict__.items()},
+                       **({"model_type": "kimi_k31"} if a.k31 else {})),
         "prompt_ids": prompt[0].tolist(),
         "full_ids": full[0].tolist(),
         "tf_pred": tf_pred[0].tolist(),

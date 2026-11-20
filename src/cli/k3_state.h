@@ -32,7 +32,7 @@
  * refused rather than read with a guessed layout; state files are session artifacts,
  * written and read by the same binary within one conversation, not a long-lived
  * format. */
-#define K3_STATE_VER   3
+#define K3_STATE_VER   4   /* 4: MLA cache rows hold the latent (+ DSA key), not expanded k/v */
 
 typedef struct {
     char    magic[4];

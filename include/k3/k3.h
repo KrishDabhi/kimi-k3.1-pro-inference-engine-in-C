@@ -117,6 +117,15 @@ typedef struct {
      * layers are 3,7,11,...,87,91,92 and layers 91 and 92 are BOTH MLA. */
     int  n_full_attn;
     int *full_attn;        /* one-based layer indices */
+
+    /* DSA lightning indexer (Kimi K3.1). dsa_topk == 0 means plain dense MLA (Kimi K3).
+     * When set, EVERY full-attention layer carries an indexer (k3_cfg.h refuses a
+     * config whose dsa_layers differ from full_attn_layers). Released K3.1 Pro values:
+     * 32 heads x 128, top-k 2048, LayerNorm eps = rms_norm_eps. */
+    int   dsa_heads;       /* 32    */
+    int   dsa_dim;         /* 128   */
+    int   dsa_topk;        /* 2048  */
+    float dsa_eps;         /* 1e-5  */
 } K3Cfg;
 
 int  k3_is_mla(const K3Cfg *c, int layer);   /* layer is ZERO-based */
@@ -206,6 +215,15 @@ typedef struct {
     const void  *kv_a, *kv_b;
     const void  *o, *g;                 /* g may be NULL when the gate is disabled */
     const float *q_a_norm, *kv_a_norm;  /* elementwise in k3_rmsnorm: stays fp32   */
+    /* DSA indexer (K3.1 only; all NULL for K3). idx_q follows wdt like the matrices
+     * above. idx_k and idx_w are small and always fp32 (bound WIDE), so a checkpoint
+     * that ships them in another dtype never demotes the whole layer.
+     *   idx_q  [dsa_heads*dsa_dim][q_lora]  indexer.wq_b, reads the normed q latent
+     *   idx_k  [dsa_dim][hidden]            indexer.wk
+     *   idx_w  [dsa_heads][hidden]          indexer.weights_proj
+     *   idx_kn_w, idx_kn_b [dsa_dim]        indexer.k_norm (biased LayerNorm) */
+    const void  *idx_q;
+    const float *idx_k, *idx_w, *idx_kn_w, *idx_kn_b;
     int          wdt;
 } K3MlaW;
 
@@ -412,8 +430,21 @@ extern long k3_expert_drops;
 #define K3_MAX_PROMPT 32768
 #define K3_MAX_GEN     4096
 
-/* Bytes of MLA KV cache per position, measured on the released checkpoint. */
-#define K3_KV_BYTES_PER_POS 2370000.0
+/* MLA KV cache, per position per MLA layer: the normed compressed latent (kv_lora),
+ * then the DSA indexer key (dsa_dim) when the model has one. The shared rope slot
+ * (qk_rope) lives in its own buffer. Attention is served ABSORBED from the latent
+ * (see k3_mla_cached), so nothing per-head is cached.
+ *   K3      : 24 x (512 + 64) x 4 B        =  55,296 B per position
+ *   K3.1 Pro: 24 x (512 + 128 + 64) x 4 B  =  67,584 B per position
+ * The previous layout cached expanded per-head K and V: 2.37 MB per position. */
+static inline int k3_kv_row(const K3Cfg *c)
+{
+    return c->kv_lora + (c->dsa_topk > 0 ? c->dsa_dim : 0);
+}
+static inline double k3_kv_bytes_per_pos(const K3Cfg *c)
+{
+    return (double)c->n_full_attn * (double)(k3_kv_row(c) + c->qk_rope) * 4.0;
+}
 
 /* idx and wt must each hold topk entries. */
 void   k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,

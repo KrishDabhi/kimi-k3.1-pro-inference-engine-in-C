@@ -133,6 +133,14 @@ class K3Config:
     # configuration_kimi_k3.py:152-156 tests (layer_idx + 1) in kda_layers.
     full_attn_layers: list[int] = field(default_factory=list)
 
+    # ---- Kimi K3.1 DSA lightning indexer. None = Kimi K3 (dense MLA). ----
+    # Same keys as the released text_config.dsa_config:
+    #   {"dsa_layers": [...one-based, == full_attn_layers], "index_num_heads": 32,
+    #    "index_head_dim": 128, "index_topk": 2048}
+    # The indexer key LayerNorm uses index_norm_eps when given, else rms_norm_eps
+    # (llama.cpp conversion/kimi_k3.py KimiK31Model.set_gguf_parameters).
+    dsa_config: dict | None = None
+
     def __post_init__(self):
         if not self.full_attn_layers:
             # 3 KDA then 1 MLA, repeating, plus a trailing MLA at the very end.
@@ -303,11 +311,14 @@ class GatedMLA(nn.Module):
         self.kv_b_proj = nn.Linear(c.kv_lora_rank, Hn * (self.qk_nope + self.vh), bias=False)
         self.o_proj = nn.Linear(Hn * self.vh, E, bias=False)
         self.g_proj = nn.Linear(E, Hn * self.vh, bias=False) if c.mla_use_output_gate else None
+        self.indexer = DSAIndexer(c) if c.dsa_config else None
+        self.last_topk_gap = None    # smallest score gap at the top-k boundary (oracle check)
 
     def forward(self, x, cache=None):
         B, T, _ = x.shape
         H = self.H
-        q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x))).view(B, T, H, self.qh)
+        qr = self.q_a_layernorm(self.q_a_proj(x))
+        q = self.q_b_proj(qr).view(B, T, H, self.qh)
         q_nope, q_rope = q.split([self.qk_nope, self.qk_rope], dim=-1)
 
         c_kv = self.kv_a_proj_with_mqa(x)
@@ -315,10 +326,13 @@ class GatedMLA(nn.Module):
         latent = self.kv_a_layernorm(latent)
         # NO ROTATION APPLIED ANYWHERE. rotary_emb is None. :403
 
+        ik = self.indexer.keys(x) if self.indexer is not None else None
         if cache is not None and cache[0] is not None:
             latent = torch.cat([cache[0], latent], dim=1)
             k_rope = torch.cat([cache[1], k_rope], dim=1)
-        new_cache = (latent, k_rope)
+            if ik is not None:
+                ik = torch.cat([cache[2], ik], dim=1)
+        new_cache = (latent, k_rope, ik)
 
         kv = self.kv_b_proj(latent).view(B, -1, H, self.qk_nope + self.vh)
         k_nope, v = kv.split([self.qk_nope, self.vh], dim=-1)
@@ -331,12 +345,58 @@ class GatedMLA(nn.Module):
         att = torch.matmul(qs, ks.transpose(-1, -2)) * self.scale
         Tq, Tk = att.shape[-2], att.shape[-1]
         causal = torch.ones(Tq, Tk, dtype=torch.bool, device=x.device).tril(Tk - Tq)
+        if self.indexer is not None:
+            keep, self.last_topk_gap = self.indexer.select(qr, x, ik, causal)
+            causal = causal & keep
         att = att.masked_fill(~causal, float('-inf')).softmax(-1)
         y = torch.matmul(att, vs).transpose(1, 2).reshape(B, T, H * self.vh)
 
         if self.g_proj is not None:
             y = y * torch.sigmoid(self.g_proj(x)).float()             # gate, no norm
         return self.o_proj(y.to(x.dtype)), new_cache
+
+
+class DSAIndexer(nn.Module):
+    """Kimi K3.1 lightning indexer, as llama.cpp src/models/kimi-k31.cpp build_dsa_layer:
+         iq_h = wq_b(q latent after q_a_layernorm)          per head, index_head_dim
+         k_s  = LayerNorm(wk(x_s))  (biased)                one key shared by all heads
+         w_h  = weights_proj(x) * (index_head_dim * index_num_heads) ** -0.5
+         I(t,s) = sum_h relu(iq_h . k_s) * w_h
+       and each query keeps the index_topk visible keys with the largest I."""
+
+    def __init__(self, c: K3Config):
+        super().__init__()
+        d = c.dsa_config
+        self.nh, self.hd, self.topk = d["index_num_heads"], d["index_head_dim"], d["index_topk"]
+        eps = d.get("index_norm_eps", c.rms_norm_eps)
+        self.wq_b = nn.Linear(c.q_lora_rank, self.nh * self.hd, bias=False)
+        self.wk = nn.Linear(c.hidden_size, self.hd, bias=False)
+        self.weights_proj = nn.Linear(c.hidden_size, self.nh, bias=False)
+        self.k_norm = nn.LayerNorm(self.hd, eps=eps)
+
+    def keys(self, x):
+        return self.k_norm(self.wk(x))
+
+    def select(self, qr, x, ik, causal):
+        B, T, _ = qr.shape
+        iq = self.wq_b(qr).view(B, T, self.nh, self.hd)
+        iw = self.weights_proj(x) * (self.hd * self.nh) ** -0.5
+        score = (torch.einsum("bthd,bsd->bths", iq, ik).relu() * iw[..., None]).sum(2)
+        score = score.masked_fill(~causal, float("-inf"))
+        S = score.shape[-1]
+        k = min(self.topk, S)
+        top = score.topk(k, dim=-1)
+        keep = torch.zeros_like(score, dtype=torch.bool).scatter_(-1, top.indices, True)
+        # boundary gap per query that actually prunes: kth vs (k+1)th visible score.
+        gap = None
+        if S > k:
+            nxt = score.topk(k + 1, dim=-1).values
+            vis = causal.sum(-1)                       # [T]
+            prunes = vis > k
+            if prunes.any():
+                g = (nxt[..., k - 1] - nxt[..., k])[:, prunes]
+                gap = float(g.min())
+        return keep[0] if B == 1 else keep, gap
 
 
 # --------------------------------------------------------------------------- MoE

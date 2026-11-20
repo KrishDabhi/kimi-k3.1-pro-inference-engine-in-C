@@ -85,7 +85,7 @@ static void arrays_alloc(Arrays *a, int kv_cap, const K3Cfg *c)
 {
     memset(a, 0, sizeof *a);
     a->kv_cap = kv_cap;
-    a->kvpp   = (int64_t)c->n_heads * (c->qk_nope + c->v_head);
+    a->kvpp   = (int64_t)k3_kv_row(c);
     a->ropepp = c->qk_rope;
     a->kvc    = (float *)calloc((size_t)N_MLA * kv_cap * a->kvpp, sizeof(float));
     a->ropec  = (float *)calloc((size_t)N_MLA * kv_cap * a->ropepp, sizeof(float));

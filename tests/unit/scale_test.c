@@ -144,15 +144,11 @@ int main(void)
     printf("\nper-sequence state, FIXED regardless of context:\n");
     printf("  KDA recurrent : %s at bf16\n", b1);
     printf("  ShortConv     : %s at bf16\n", b2);
-    /* What the engine ACTUALLY caches, which is not the compressed latent. Re-expanding
-     * the 576-float latent through kv_b for every cached position would cost an O(T)
-     * sweep of 24576x512 matmuls per layer per token, so k3_mla_cached stores the
-     * EXPANDED per-head keys and values plus the shared rope slot, in fp32. That is 42x
-     * the latent, and quoting the latent figure here understated the cost by the same
-     * factor. */
-    const double kv_tok = ((double)c.n_heads * (c.qk_nope + c.v_head) + c.qk_rope) * 24 * 4;
+    /* What the engine caches: the normed compressed latent (+ the DSA indexer key on
+     * K3.1) and the shared rope slot, fp32, served absorbed by k3_mla_cached. */
+    const double kv_tok = ((double)k3_kv_row(&c) + c.qk_rope) * 24 * 4;
     human(kv_tok, b1, sizeof b1);
-    printf("  MLA KV        : %s per position (24 MLA layers, EXPANDED k and v, fp32)\n", b1);
+    printf("  MLA KV        : %s per position (24 MLA layers, latent + rope slot, fp32)\n", b1);
     for (long ctx = 8192; ctx <= 1048576; ctx *= 16) {
         human(kv_tok * (double)ctx, b1, sizeof b1);
         printf("                  %s at %ld context\n", b1, ctx);

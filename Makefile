@@ -492,6 +492,14 @@ test: $(CLI_BIN) $(TEST_BINS)
 	@echo "== real dimensions ==";   ./$(BIN)/scale_test
 	@echo "== trunk streaming ==";   ./$(BIN)/test_trunk
 	@echo "== full-model oracle =="; ./$(BIN)/k3_model $(FIXTURES)
+	@echo "== full-model oracle, Kimi K3.1 (DSA) =="; ./$(BIN)/k3_model $(FIXTURES)/k31
+	@echo "== DSA negative control: dense attention must FAIL the K3.1 oracle =="; \
+	  neg=$$(mktemp -d) && cp $(FIXTURES)/k31/* $$neg/ && \
+	  sed -i.bak 's/"index_topk": 6/"index_topk": 1000/' $$neg/ref_k3.json && \
+	  grep -q '"index_topk": 1000' $$neg/ref_k3.json || { echo "  could not edit fixture"; exit 1; }; \
+	  if ./$(BIN)/k3_model $$neg >/dev/null 2>&1; then \
+	      echo "  dense attention PASSED the DSA oracle: the fixture cannot see DSA"; rm -rf $$neg; exit 1; \
+	  else echo "  dense attention rejected, as it must be"; rm -rf $$neg; fi
 	@echo
 	@if [ ! -f "$(TOK_FILES)/tiktoken.model" ]; then \
 	     echo "NOTE: tokenizer parity did NOT run; see above. Everything else did."; \
