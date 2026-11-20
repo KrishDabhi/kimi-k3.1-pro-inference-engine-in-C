@@ -202,7 +202,7 @@ K31_DSA = {"dsa_layers": [4, 8, 12, 13], "index_num_heads": 8, "index_head_dim":
 
 
 def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = False,
-          iq1s_dims: bool = False):
+          iq1s_dims: bool = False, experts: int = 0, topk: int = 0):
     torch.manual_seed(seed)
     kw = dict(moe_intermediate_size=64)
     if k31:
@@ -216,6 +216,10 @@ def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = Fals
         # must be multiples of 256, as they are in K3 (3584, 3072)
         kw["routed_expert_hidden_size"] = 256
         kw["moe_intermediate_size"] = 256
+    if experts:
+        kw["num_experts"] = experts
+    if topk:
+        kw["num_experts_per_token"] = topk
     cfg = tiny_config(**kw)
     model = K3Model(cfg).to(torch.float32).eval()
     with torch.no_grad():
@@ -279,10 +283,12 @@ def main():
                     help="plain std-0.02 init (non-chaotic), for quantisation comparisons")
     ap.add_argument("--iq1s-dims", action="store_true",
                     help="latent and moe_inter 256, so experts can be IQ1_S")
+    ap.add_argument("--experts", type=int, default=0, help="override num_experts")
+    ap.add_argument("--topk", type=int, default=0, help="override num_experts_per_token")
     a = ap.parse_args()
 
     os.makedirs(a.out_dir, exist_ok=True)
-    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle, a.iq1s_dims)
+    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle, a.iq1s_dims, a.experts, a.topk)
     ids = [int(v) for v in a.prompt_ids.split(",") if v != ""]
     print("model: hidden %d, layers %d, vocab %d, experts %d, moe_inter %d" %
           (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size,

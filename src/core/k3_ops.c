@@ -712,6 +712,49 @@ size_t k3_mla_scratch(const K3Cfg *c, int T)
  * numbers rather than an invariant, and it is the same class of hazard documented at
  * the scratch layout in k3_mla_cached. Size with k3_moe_scratch().
  */
+/* ------------------------------------------------ expert I/O overlapped with compute ----
+ * Decode reads the top-k experts of a layer from SSD, then multiplies them. Done serially,
+ * the CPU idles during the reads and the SSD idles during the maths. Here an I/O thread
+ * fetches the top-k in groups of K3_IO_GROUP through getmany() (each group is still a
+ * parallel, chunked, O_DIRECT batch), publishing how many experts are resident; the main
+ * thread first computes the latent down-projection and the shared expert, which do not
+ * depend on the experts, then multiplies expert j as soon as its group has landed.
+ *
+ * Arithmetic is untouched: experts are still multiplied and accumulated in top-k index
+ * order j = 0..nk-1, and the shared expert is still added last, so the output is
+ * bit-identical to the serial path (K3_NO_OVERLAP=1 selects it, for A/B). The cache's
+ * bookkeeping is mutex-protected (k3_cache.h), and the slots of a group being read are
+ * INFLIGHT, which no get() can hand out. */
+#include <pthread.h>
+#include <sched.h>
+
+#define K3_IO_GROUP 4
+
+typedef struct {
+    K3ExpertSrc *src;
+    int          layer, n;
+    const int   *ids;
+    int          done;      /* experts [0, done) are resident; atomic */
+} K3IoJob;
+
+static void *k3_io_main(void *arg)
+{
+    K3IoJob *j = (K3IoJob *)arg;
+    for (int g = 0; g < j->n; g += K3_IO_GROUP) {
+        const int m = (j->n - g) < K3_IO_GROUP ? (j->n - g) : K3_IO_GROUP;
+        j->src->getmany(j->src, j->layer, j->ids + g, m);
+        __atomic_store_n(&j->done, g + m, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+
+static int k3_overlap_enabled(void)
+{
+    static int v = -1;
+    if (v < 0) v = getenv("K3_NO_OVERLAP") ? 0 : 1;
+    return v;
+}
+
 void k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,
             int T, int *idx, float *wt, float *scratch)
 {
@@ -751,19 +794,33 @@ void k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,
             if (wsum > 0.0f) for (int j = 0; j < nk; j++) wt[j] /= wsum;
         }
 
+        /* Start the expert reads first, so they run under the work below. */
+        K3IoJob job; pthread_t io; int io_on = 0;
+        const int can_batch = !w->cache_only && w->src && w->src->getmany;
+        if (can_batch && k3_overlap_enabled() && nk > 0) {
+            job.src = w->src; job.layer = w->layer; job.n = nk; job.ids = idx; job.done = 0;
+            io_on = pthread_create(&io, NULL, k3_io_main, &job) == 0;
+        }
+
         /* 2. down-project into the latent space */
         k3_mmw(z, xt, w->down, w->wdt, E, L);
 
+        /* 6 (early). The shared expert reads only xt, so it is computed while the routed
+         * experts load; its sum into ot happens at the very end, as before. */
+        k3_mmw(sgu,      xt, w->sh1, w->wdt, E, SI);
+        k3_mmw(sgu + SI, xt, w->sh3, w->wdt, E, SI);
+        k3_situ_glu(sact, sgu, SI, c->situ_b1, c->situ_b2);
+        k3_mmw(sdn, sact, w->sh2, w->wdt, SI, E);
+
         /* 3. the selected experts, in latent space, weighted and summed */
         for (int i = 0; i < L; i++) accL[i] = 0.0f;
-        /* Hand the WHOLE top-k to the source first, so its reads can overlap. Without
-         * this the loop below misses, blocks on a 17.55 MB read, computes, misses
-         * again: a queue depth of one against a drive that needs depth to reach its
-         * rated bandwidth. getmany is optional and may be NULL, in which case nothing
-         * changes and the loop reads them one at a time exactly as before. */
-        if (!w->cache_only && w->src && w->src->getmany)
+        /* Without the overlap, hand the WHOLE top-k to the source at once so its reads
+         * run concurrently (queue depth), as the engine always has. */
+        if (can_batch && !io_on)
             w->src->getmany(w->src, w->layer, idx, nk);
         for (int j = 0; j < nk; j++) {
+            if (io_on)
+                while (__atomic_load_n(&job.done, __ATOMIC_ACQUIRE) <= j) sched_yield();
             if (w->src) {
                 /* Streamed: the expert stays MXFP4 and the matmul reads nibbles. In
                  * cache-only mode every idx[j] is known resident, so resident() serves it
@@ -801,15 +858,14 @@ void k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,
             for (int i = 0; i < L; i++) accL[i] += wj * edn[i];
         }
 
+        if (io_on) pthread_join(io, NULL);
+
         /* 4. RMSNorm the AGGREGATE (not per expert), then 5. up-project */
         if (c->latent_norm) k3_rmsnorm(accL, accL, w->latent_norm, L, c->rms_eps);
         k3_mmw(ot, accL, w->up, w->wdt, L, E);
 
-        /* 6. shared expert on the ORIGINAL full-width input, added UNWEIGHTED */
-        k3_mmw(sgu,      xt, w->sh1, w->wdt, E, SI);
-        k3_mmw(sgu + SI, xt, w->sh3, w->wdt, E, SI);
-        k3_situ_glu(sact, sgu, SI, c->situ_b1, c->situ_b2);
-        k3_mmw(sdn, sact, w->sh2, w->wdt, SI, E);
+        /* 6. shared expert (computed above, on the ORIGINAL full-width input), added
+         * UNWEIGHTED */
         for (int i = 0; i < E; i++) ot[i] += sdn[i];
     }
 }

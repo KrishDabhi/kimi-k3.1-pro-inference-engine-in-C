@@ -269,7 +269,7 @@ static void usage(FILE *f)
 "  --ids 1,2,3           raw token ids; the reproducible channel used by the tests\n"
 "\n"
 "memory:\n"
-"  --preset NAME         auto | ultra | laptop | desktop | workstation | server | max\n"
+"  --preset NAME         auto | 16gb | ultra | laptop | desktop | workstation | server | max\n"
 "                        auto sizes both budgets from this machine's free RAM,\n"
 "                        trunk-first; also spelled --trunk-gb auto\n"
 "  --list-presets        show each preset's split and expected speed\n"
@@ -399,6 +399,9 @@ static void k3_preset_list(FILE *f)
                 K3_PRESETS[i].trunk_gb, K3_PRESETS[i].cache_gb, K3_PRESETS[i].note);
     fprintf(f, "  %-12s %6s / %-6s  %s\n", "auto", "fit", "fit",
             "sizes both from this machine's free RAM, trunk-first. Recommended.");
+    fprintf(f, "  %-12s %6s / %-6s  %s\n", "16gb", "fit", "0.40",
+            "16-32 GB machines: streams embedding + lm_head, minimal expert cache,\n"
+            "                              all remaining RAM pins trunk layers.");
     fprintf(f, "\nAll presets stream the trunk, so they need --trunk <packed_dir>.\n"
                "Run scripts/k3-doctor.sh to see which one this machine fits.\n");
 }
@@ -921,6 +924,7 @@ int main(int argc, char **argv)
     int stop_id[8]; int n_stop = 0, hit_stop = 0, stopped_at = -1;
     double cache_gb = 64.0, trunk_gb = 16.0;
     int budget_auto = 0;
+    int fit16 = 0;          /* --preset 16gb: computed below, after parsing */
     int spec_n = 0;
     int tf_check = 0;
     const char *draft_dir = NULL;
@@ -1061,6 +1065,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--thinking-effort") && i + 1 < argc) { chat_opts.thinking_effort = argv[++i]; effort_set = 1; }
         else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) logits_path = argv[++i];
         else if (!strcmp(argv[i], "--dump-cache-trace") && i + 1 < argc) trace_dir = argv[++i];
+        else if (!strcmp(argv[i], "--preset") && i + 1 < argc && !strcmp(argv[i + 1], "16gb")) {
+            i++;
+            fit16 = 1;
+            budget_auto = 0;
+            preset_name = "16gb";
+            ultra = 1;
+        }
         else if (!strcmp(argv[i], "--preset") && i + 1 < argc && !strcmp(argv[i + 1], "auto")) {
             /* Not in the table: the table is fixed budgets, auto is computed from this
              * machine's MemAvailable at startup, below, once parsing is complete. */
@@ -1113,6 +1124,37 @@ int main(int argc, char **argv)
         fprintf(stderr, "--ultra-low-memory needs --trunk; resident trunk cannot fit its "
                         "memory contract\n");
         return 2;
+    }
+    /* --preset 16gb: machines whose RAM is a small fraction of even the quantised trunk.
+     * Every byte read per token costs the same SSD time whether it is a trunk layer or an
+     * lm_head row, so the plan only has to (1) hold nothing that is NOT read every token,
+     * which means streaming the 2.35 GB embedding table one row per token (ultra path),
+     * (2) keep the expert cache at the top-k + 1 slots the router needs, since K3's flat
+     * routing gives a small cache no hits (docs/data/memory-ladder.tsv: 0.0% at <= 64 GB),
+     * and (3) pin trunk layers with everything else. lm_head is streamed in chunks by the
+     * same path; pinning it instead would save exactly as many bytes as the trunk layers
+     * it displaced. Fixed costs reserved: 1.5 GB scratch / index / buffers, the KDA state
+     * (0.45 GB on K3.1 Pro), 0.6 GB of KV cache (8.8k positions at 67.6 KB) and the
+     * admission headroom; the admission check below still refuses a plan that does not
+     * fit. The repo's measured 55%-of-RAM partial-pin ceiling (see auto) was taken on a
+     * 228 GB host with a bf16 trunk; this preset does not apply it, so measure both on
+     * your machine with the ladder harness in the README before relying on either. */
+    if (fit16) {
+        K3MemAvail mp;
+        const double avail = mem_available_bytes(&mp);
+        if (mp.malformed) return 2;
+        if (avail <= 0.0) {
+            fprintf(stderr, "--preset 16gb could not read available memory; pass explicit "
+                            "--trunk-gb/--cache-gb with --ultra-low-memory\n");
+            return 2;
+        }
+        const double reserve = 1.5 + 0.45 + 0.6 + (1.0 - K3_MEM_ADMIT) * (avail / 1e9);
+        cache_gb = 0.40;   /* 17 MXFP4 slots = 0.30 GB; 17 IQ1_S slots = 0.11 GB */
+        trunk_gb = avail / 1e9 - reserve - cache_gb;
+        if (trunk_gb < 2.5) trunk_gb = 2.5;
+        printf("16gb budget: %.1f GB available, %.1f GB reserved -> trunk %.1f GB pinned/ring, "
+               "expert cache %.2f GB, embedding rows and lm_head streamed\n",
+               avail / 1e9, reserve, trunk_gb, cache_gb);
     }
     if (ultra && budget_auto) {
         fprintf(stderr, "--ultra-low-memory uses explicit bounded budgets; use "

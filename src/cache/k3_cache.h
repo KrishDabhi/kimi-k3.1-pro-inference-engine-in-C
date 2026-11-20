@@ -33,6 +33,8 @@
 #ifndef K3_CACHE_H
 #define K3_CACHE_H
 
+#include <pthread.h>
+
 #include "k3.h"
 #include "k3_load.h"
 #include "k3_st.h"
@@ -91,6 +93,14 @@ typedef struct {
     int          trace_enabled;  /* library default: on; CLI opts in explicitly */
     int32_t     *trace;
     int64_t      ntrace, captrace;
+
+    /* Guards the bookkeeping above (slot_of, key_of, used_at, ref, pad, stats, trace).
+     * k3_moe reads the next group of experts on an I/O thread while the main thread
+     * calls get() for the group that already arrived, so get(), resident() and the
+     * reserve / publish phases of getmany() all take it. The READS themselves run
+     * unlocked, into slots marked INFLIGHT that nothing else may hand out. */
+    pthread_mutex_t mu;
+    int          mu_ok;
 } K3Cache;
 
 /* budget_bytes is the arena size; it is rounded down to whole experts. Fails if that

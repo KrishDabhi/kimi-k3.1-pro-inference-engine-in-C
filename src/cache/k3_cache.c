@@ -183,10 +183,18 @@ static int64_t expert_chunk_bytes(void)
  * next request for that expert would count a HIT and multiply garbage. That exact bug
  * existed in the trunk ring and is why the order here is deliberate.
  */
+static int cache_getmany_locked(K3Cache *c, int layer, const int *ids, int n);
+
 static int cache_getmany(K3ExpertSrc *self, int layer, const int *ids, int n)
 {
     K3Cache *c = (K3Cache *)self;
     if (n <= 0) return 0;
+    return cache_getmany_locked(c, layer, ids, n);
+}
+
+static int cache_getmany_locked(K3Cache *c, int layer, const int *ids, int n)
+{
+    pthread_mutex_lock(&c->mu);           /* phase 1 runs under the lock */
 
     typedef struct {
         int slot; int expert; K3ExpertRef r; int64_t got, pad;
@@ -226,7 +234,7 @@ static int cache_getmany(K3ExpertSrc *self, int layer, const int *ids, int n)
         w[nw].slot = slot; w[nw].expert = e; w[nw].r = r; w[nw].got = -1; w[nw].pad = 0;
         nw++;
     }
-    if (nw == 0) return 0;
+    if (nw == 0) { pthread_mutex_unlock(&c->mu); return 0; }
 
     /* Issue in DISK-OFFSET order. Experts are not stored id-ordered inside a shard, so
      * sorting by where the bytes actually live turns a scattered set of seeks into a
@@ -300,6 +308,7 @@ static int cache_getmany(K3ExpertSrc *self, int layer, const int *ids, int n)
         }
     }
 
+    pthread_mutex_unlock(&c->mu);         /* phase 2: reads, unlocked, into INFLIGHT slots */
     const double t0 = now_s();
 #ifdef _OPENMP
 #   pragma omp parallel for schedule(dynamic, 1)
@@ -320,6 +329,7 @@ static int cache_getmany(K3ExpertSrc *self, int layer, const int *ids, int n)
         cgot[k] = k3_st_read_aligned(c->st, w[i].r.shard, w[i].lo + base, len,
                                      dst + base, c->slot_bytes - base, &p);
     }
+    pthread_mutex_lock(&c->mu);           /* phase 3 runs under the lock */
     c->load_seconds += now_s() - t0;
 
     for (int i = 0; i < nw; i++) {
@@ -365,6 +375,7 @@ static int cache_getmany(K3ExpertSrc *self, int layer, const int *ids, int n)
         c->prefetch_reads++;
         ok++;
     }
+    pthread_mutex_unlock(&c->mu);
     return ok;
 }
 
@@ -377,10 +388,11 @@ static int cache_resident(K3ExpertSrc *self, int layer, int expert, K3ExpertQ *o
     if (layer < 0 || layer >= c->n_layers || expert < 0 || expert >= c->n_experts)
         return 0;
     const int32_t key = layer * c->n_experts + expert;
+    pthread_mutex_lock(&c->mu);
     const int slot = c->slot_of[key];
-    if (slot < 0) return 0;
-    if (out) fill_q(c, slot, out);
-    return 1;
+    if (slot >= 0 && out) fill_q(c, slot, out);
+    pthread_mutex_unlock(&c->mu);
+    return slot >= 0;
 }
 
 static int cache_get(K3ExpertSrc *self, int layer, int expert, K3ExpertQ *out)
@@ -390,6 +402,7 @@ static int cache_get(K3ExpertSrc *self, int layer, int expert, K3ExpertQ *out)
         fprintf(stderr, "k3_cache: out of range L%d expert %d\n", layer, expert);
         return -1;
     }
+    pthread_mutex_lock(&c->mu);
     c->hist[layer * c->n_experts + expert]++;
 
     /* Record the request before serving it. The trace must reflect what the MODEL
@@ -408,9 +421,9 @@ static int cache_get(K3ExpertSrc *self, int layer, int expert, K3ExpertQ *out)
     }
 
     const int slot = admit(c, layer, expert);
-    if (slot < 0) return -1;
-    fill_q(c, slot, out);
-    return 0;
+    if (slot >= 0) fill_q(c, slot, out);
+    pthread_mutex_unlock(&c->mu);
+    return slot < 0 ? -1 : 0;
 }
 
 int k3_cache_init(K3Cache *c, const K3St *st, const K3Cfg *cfg, int64_t budget_bytes)
@@ -428,6 +441,8 @@ int k3_cache_init(K3Cache *c, const K3St *st, const K3Cfg *cfg, int64_t budget_b
         fprintf(stderr, "k3_cache: batch prefetch DISABLED by K3_NOPREFETCH\n");
     c->src.ctx = c;
     c->st = st;
+    c->mu_ok = pthread_mutex_init(&c->mu, NULL) == 0;
+    if (!c->mu_ok) { fprintf(stderr, "k3_cache: mutex init failed\n"); return -1; }
     c->n_layers = cfg->n_layers;
     c->n_experts = cfg->n_experts;
     c->latent = cfg->latent;
@@ -534,6 +549,7 @@ void k3_cache_free(K3Cache *c)
     k3_aligned_free(c->arena); free(c->slot_of); free(c->key_of);
     free(c->used_at); free(c->pinned); free(c->ref); free(c->pad); free(c->hist);
     free(c->trace);
+    if (c->mu_ok) pthread_mutex_destroy(&c->mu);
     memset(c, 0, sizeof *c);
 }
 
