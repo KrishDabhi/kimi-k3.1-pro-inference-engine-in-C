@@ -1148,11 +1148,11 @@ int main(int argc, char **argv)
      * and (3) pin trunk layers with everything else. lm_head is streamed in chunks by the
      * same path; pinning it instead would save exactly as many bytes as the trunk layers
      * it displaced. Fixed costs reserved: 1.5 GB scratch / index / buffers, the KDA state
-     * (0.45 GB on K3.1 Pro), 0.6 GB of KV cache (8.8k positions at 67.6 KB) and the
-     * admission headroom; the admission check below still refuses a plan that does not
-     * fit. The repo's measured 55%-of-RAM partial-pin ceiling (see auto) was taken on a
-     * 228 GB host with a bf16 trunk; this preset does not apply it, so measure both on
-     * your machine with the ladder harness in the README before relying on either. */
+     * (0.45 GB on K3.1 Pro), 0.6 GB of KV cache (8.8k positions at 67.6 KB) and
+     * max(1 GB, 5%) of MemAvailable left to the OS page cache; the admission check
+     * below still refuses a plan that does not fit. A 55%-of-RAM partial-pin ceiling
+     * was measured on Kimi K3 on a 228 GB host with a bf16 trunk (see auto); this preset
+     * does not apply it. Check peak RSS and s/token on the target machine. */
     if (fit16) {
         K3MemAvail mp;
         const double avail = mem_available_bytes(&mp);
@@ -1162,13 +1162,23 @@ int main(int argc, char **argv)
                             "--trunk-gb/--cache-gb with --ultra-low-memory\n");
             return 2;
         }
-        const double reserve = 1.5 + 0.45 + 0.6 + (1.0 - K3_MEM_ADMIT) * (avail / 1e9);
-        cache_gb = 0.40;   /* 17 MXFP4 slots = 0.30 GB; 17 IQ1_S slots = 0.11 GB */
+        /* The OS is never in `avail`: MemAvailable is what the kernel can hand out AFTER
+         * everything already running (kernel, services, desktop). What it does include is
+         * reclaimable page cache, part of which is the OS's own working set (program and
+         * library pages). Taking all of it makes the system page those back in from the
+         * OS drive. So at least 1 GB of MemAvailable is left untouched, or 5% of it if
+         * that is more. */
+        const double os_keep = (1.0 - K3_MEM_ADMIT) * (avail / 1e9) > 1.0
+                             ? (1.0 - K3_MEM_ADMIT) * (avail / 1e9) : 1.0;
+        const double reserve = 1.5 + 0.45 + 0.6 + os_keep;
+        cache_gb = 0.40;   /* 17 slots: MXFP4 0.30 GB, IQ2_XXS 0.15 GB, IQ1_S 0.11 GB */
         trunk_gb = avail / 1e9 - reserve - cache_gb;
         if (trunk_gb < 2.5) trunk_gb = 2.5;
-        printf("16gb budget: %.1f GB available, %.1f GB reserved -> trunk %.1f GB pinned/ring, "
-               "expert cache %.2f GB, embedding rows and lm_head streamed\n",
-               avail / 1e9, reserve, trunk_gb, cache_gb);
+        printf("16gb budget: %.1f GB available (the OS and running programs already excluded), "
+               "%.2f GB kept free for the OS page cache, %.2f GB scratch + KDA state + KV cache "
+               "-> trunk %.1f GB pinned/ring, expert cache %.2f GB, embedding rows and lm_head "
+               "streamed\n",
+               avail / 1e9, os_keep, 2.55, trunk_gb, cache_gb);
     }
     if (ultra && budget_auto) {
         fprintf(stderr, "--ultra-low-memory uses explicit bounded budgets; use "

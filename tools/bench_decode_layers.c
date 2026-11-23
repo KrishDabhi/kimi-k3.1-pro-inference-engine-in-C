@@ -1,5 +1,6 @@
 /* bench_decode_layers.c - CPU time of ONE decode step (T=1) per layer type, at the real
- * Kimi K3.1 Pro dimensions, with Q8_0 trunk weights (the --preset 16gb target layout).
+ * Kimi K3.1 Pro dimensions, in the --preset 16gb layout: Q3_K trunk (Q8_0 for rows that
+ * are not 256 wide, as quant_trunk.py writes them), IQ2_XXS experts, Q8_0 lm_head.
  * Weights are random; only time is measured. No I/O: weights are resident, so this is the
  * compute that the SSD stream must hide.
  *
@@ -8,7 +9,7 @@
  *   OMP_NUM_THREADS=8 ./bench_decode_layers [ctx ...]
  *
  * Per-token totals use 24 DSA layers, 69 KDA layers, 92 MoE layers (shared expert +
- * latent down/up + 16 IQ1_S experts) and the bf16 lm_head.
+ * latent down/up + 16 IQ2_XXS experts) and the Q8_0 lm_head.
  */
 #include <omp.h>
 #include <stdint.h>
@@ -29,6 +30,16 @@ static void *q8(int out, int in)            /* random Q8_0 matrix, d = 2^-10 */
     unsigned char *p = aligned_alloc(64, (n + 63) & ~(size_t)63);
     for (size_t i = 0; i < n; i++) p[i] = (unsigned char)rnd();
     for (size_t b = 0; b < n / 34; b++) { uint16_t h = 0x1400; memcpy(p + b * 34, &h, 2); }
+    return p;
+}
+/* random trunk matrix in the Q3_K-tagged layout: Q3_K when in % 256 == 0, else Q8_0 */
+static void *q3(int out, int in)
+{
+    if (in % 256) return q8(out, in);
+    const size_t n = (size_t)out * (in / 256) * 110;
+    unsigned char *p = aligned_alloc(64, (n + 63) & ~(size_t)63);
+    for (size_t i = 0; i < n; i++) p[i] = (unsigned char)rnd();
+    for (size_t b = 0; b < n / 110; b++) { uint16_t h = 0x1400; memcpy(p + b * 110 + 108, &h, 2); }
     return p;
 }
 static float *f32(size_t n, float s)
@@ -63,12 +74,12 @@ int main(int argc, char **argv)
 
     /* ---- DSA / MLA layer ---- */
     K3MlaW m; memset(&m, 0, sizeof m);
-    m.wdt = K3_WQ8_0;
-    m.q_a = q8(c.q_lora, E); m.q_b = q8(H * qh, c.q_lora);
-    m.kv_a = q8(c.kv_lora + c.qk_rope, E); m.kv_b = q8(H * (c.qk_nope + c.v_head), c.kv_lora);
-    m.o = q8(E, H * c.v_head); m.g = q8(H * c.v_head, E);
+    m.wdt = K3_WQ3_K;
+    m.q_a = q3(c.q_lora, E); m.q_b = q3(H * qh, c.q_lora);
+    m.kv_a = q3(c.kv_lora + c.qk_rope, E); m.kv_b = q3(H * (c.qk_nope + c.v_head), c.kv_lora);
+    m.o = q3(E, H * c.v_head); m.g = q3(H * c.v_head, E);
     m.q_a_norm = f32(c.q_lora, 1e-3f); m.kv_a_norm = f32(c.kv_lora, 1e-3f);
-    m.idx_q = q8(c.dsa_heads * c.dsa_dim, c.q_lora);
+    m.idx_q = q3(c.dsa_heads * c.dsa_dim, c.q_lora);
     m.idx_k = f32((size_t)c.dsa_dim * E, 1e-4f); m.idx_w = f32((size_t)c.dsa_heads * E, 1e-4f);
     m.idx_kn_w = f32(c.dsa_dim, 1e-3f); m.idx_kn_b = f32(c.dsa_dim, 1e-4f);
 
@@ -94,9 +105,9 @@ int main(int argc, char **argv)
 
     /* ---- KDA layer ---- */
     K3KdaW kw; memset(&kw, 0, sizeof kw);
-    kw.wdt = K3_WQ8_0;
-    kw.q = q8(P, E); kw.k = q8(P, E); kw.v = q8(P, E); kw.g = q8(P, E); kw.o = q8(E, P);
-    kw.f_a = q8(c.kda_head_dim, E); kw.f_b = q8(P, c.kda_head_dim); kw.b = q8(c.kda_heads, E);
+    kw.wdt = K3_WQ3_K;
+    kw.q = q3(P, E); kw.k = q3(P, E); kw.v = q3(P, E); kw.g = q3(P, E); kw.o = q3(E, P);
+    kw.f_a = q3(c.kda_head_dim, E); kw.f_b = q3(P, c.kda_head_dim); kw.b = q3(c.kda_heads, E);
     kw.q_conv = f32((size_t)P * c.conv_k, 1e-2f); kw.k_conv = f32((size_t)P * c.conv_k, 1e-2f);
     kw.v_conv = f32((size_t)P * c.conv_k, 1e-2f);
     kw.A_log = f32(c.kda_heads, 1e-3f); kw.dt_bias = f32(P, 1e-3f); kw.o_norm = f32(c.kda_head_dim, 1e-3f);
@@ -110,26 +121,25 @@ int main(int argc, char **argv)
 
     /* ---- MoE layer: router, latent down/up, shared expert, 16 IQ1_S experts ---- */
     K3MoeW mw; memset(&mw, 0, sizeof mw);
-    mw.wdt = K3_WQ8_0;
+    mw.wdt = K3_WQ3_K;
     mw.gate = f32((size_t)c.n_experts * E, 1e-4f); mw.bias = f32(c.n_experts, 1e-3f);
-    mw.down = q8(c.latent, E); mw.up = q8(E, c.latent);
-    mw.sh1 = q8(c.moe_inter * 2, E); mw.sh3 = q8(c.moe_inter * 2, E); mw.sh2 = q8(E, c.moe_inter * 2);
+    mw.down = q3(c.latent, E); mw.up = q3(E, c.latent);
+    mw.sh1 = q3(c.moe_inter * 2, E); mw.sh3 = q3(c.moe_inter * 2, E); mw.sh2 = q3(E, c.moe_inter * 2);
     mw.latent_norm = f32(c.latent, 1e-3f);
-    /* resident fp32 bank would be 896 experts; time the routed part separately with the
-     * IQ1_S kernel on 16 experts' worth of matrices instead */
-    const size_t eb = (size_t)c.moe_inter * (c.latent / 256) * 50;
+    /* the 16 routed experts, IQ2_XXS (66 bytes per 256 weights, fp16 d first) */
+    const size_t eb = (size_t)c.moe_inter * (c.latent / 256) * 66;
     unsigned char *ex = aligned_alloc(64, eb * 3 * 16);
     for (size_t i = 0; i < eb * 3 * 16; i++) ex[i] = (unsigned char)rnd();
-    for (size_t b = 0; b < eb * 3 * 16 / 50; b++) { uint16_t h = 0x1400; memcpy(ex + b * 50, &h, 2); }
+    for (size_t b = 0; b < eb * 3 * 16 / 66; b++) { uint16_t h = 0x1400; memcpy(ex + b * 66, &h, 2); }
     float *z = f32(c.latent, 1e-3f), *gu = f32(2 * c.moe_inter, 0), *edn = f32(c.latent, 0);
     double tr = 1e9, ts = 1e9;
     for (int r = 0; r < 3; r++) {
         double t = now();
         for (int e = 0; e < 16; e++) {
             const unsigned char *b = ex + (size_t)e * 3 * eb;
-            k3_matmul_iq1s(gu, z, b, c.latent, c.moe_inter);
-            k3_matmul_iq1s(gu + c.moe_inter, z, b + eb, c.latent, c.moe_inter);
-            k3_matmul_iq1s(edn, gu, b + 2 * eb, c.moe_inter, c.latent);
+            k3_matmul_iq2xxs(gu, z, b, c.latent, c.moe_inter);
+            k3_matmul_iq2xxs(gu + c.moe_inter, z, b + eb, c.latent, c.moe_inter);
+            k3_matmul_iq2xxs(edn, gu, b + 2 * eb, c.moe_inter, c.latent);
         }
         double d = now() - t; if (d < tr) tr = d;
         t = now();
@@ -142,19 +152,19 @@ int main(int argc, char **argv)
         d = now() - t; if (d < ts) ts = d;
         free(s1);
     }
-    printf("MoE: 16 IQ1_S experts : %7.2f ms   x92 = %7.1f ms/token\n", tr * 1e3, tr * 92e3);
+    printf("MoE: 16 IQ2_XXS expts : %7.2f ms   x92 = %7.1f ms/token\n", tr * 1e3, tr * 92e3);
     printf("MoE: shared + latent  : %7.2f ms   x92 = %7.1f ms/token\n", ts * 1e3, ts * 92e3);
 
-    /* ---- lm_head, bf16 ---- */
-    uint16_t *lm = aligned_alloc(64, (size_t)c.vocab * E * 2);
-    for (size_t i = 0; i < (size_t)c.vocab * E; i++) lm[i] = 0x3c00 ^ (rnd() & 0x80ff);
+    /* ---- lm_head, Q8_0 ---- */
+    void *lm = q8(c.vocab, E);
     float *lg = f32(c.vocab, 0);
-    k3_matmul_bf16(lg, x, lm, E, c.vocab);
+    k3_matmul_q8_0(lg, x, lm, E, c.vocab);
     double tl = 1e9;
-    for (int r = 0; r < 2; r++) { const double t = now(); k3_matmul_bf16(lg, x, lm, E, c.vocab); const double d = now() - t; if (d < tl) tl = d; }
-    printf("lm_head bf16          : %7.2f ms\n", tl * 1e3);
+    for (int r = 0; r < 2; r++) { const double t = now(); k3_matmul_q8_0(lg, x, lm, E, c.vocab); const double d = now() - t; if (d < tl) tl = d; }
+    printf("lm_head Q8_0          : %7.2f ms\n", tl * 1e3);
     for (int k = 0; k < nctx; k++)
-        printf("CPU per token, context %5d: %.2f s\n", ctxs[k],
-               t_mla[k] * 24 + tk * 69 + (tr + ts) * 92 + tl);
+        printf("CPU per token, context %5d: %.2f s wall = %.1f core-seconds\n", ctxs[k],
+               t_mla[k] * 24 + tk * 69 + (tr + ts) * 92 + tl,
+               (t_mla[k] * 24 + tk * 69 + (tr + ts) * 92 + tl) * omp_get_max_threads());
     return 0;
 }

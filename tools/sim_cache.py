@@ -31,7 +31,7 @@ from collections import OrderedDict, Counter
 
 import numpy as np
 
-EXPERT_BYTES = 17_547_264          # measured, not assumed: see README
+EXPERT_BYTES = 17_547_264          # one MXFP4 expert of the released checkpoint (k3_load census)
 TOTAL_EXPERTS = 92 * 896
 
 

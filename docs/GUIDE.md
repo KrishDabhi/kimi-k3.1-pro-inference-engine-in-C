@@ -1,65 +1,123 @@
 # kimi-k3.1-pro-in-C: setup and operation guide
 
-This engine runs **Kimi K3.1 Pro** on a **16 GB, i7-10700K** machine with **no weight below 2 bits**. On 16 GB the speed is set by one number: the bytes each token reads from SSD. Every change here either cuts those bytes or reads them faster.
+This engine runs **Kimi K3.1 Pro** on a **16 GB, i7-10700K, Linux** machine with **no weight below 2 bits**.
 
-Everything is verified on tiny models against PyTorch, and against ggml for every quantisation format. **Nothing here has run on the real 2.8 T weights yet.** Section 7 lists what that leaves open.
+The time per token is set by two numbers:
 
-## 1. What the engine does for 16 GB, and why
+- **SSD time:** bytes read from SSD per token ÷ read speed.
+- **CPU time:** CPU work per token ÷ cores.
 
-| change | files | effect on 16 GB |
+The engine overlaps the two, so a token takes between the larger of them and their sum.
+
+Everything here is verified on tiny models against PyTorch, and against ggml for every quantisation format. **Nothing has run on the real 2.8 T weights or on an i7-10700K yet.** Section 9 lists what that leaves open.
+
+## 1. What is in the engine, and why
+
+| Part | Files | Effect on 16 GB |
 |---|---|---|
-| **IQ2_XXS routed experts** (2.0625 bits/weight, ggml layout) | `k3_lowbit.inc`, `k3_lowbit_grids.h`, `k3_load.c`, `tools/iq1s_experts.py` | The 2-bit floor. 8.52 MB per expert; 12.53 GB of experts per token; 702 GB on disk. IQ1_S (1.56 bits) still loads, but is below the floor. |
-| **Q3_K trunk** (3.4375 bits/weight) | `k3_lowbit.inc`, `k3_bind.c`, `k3.h` (`k3_wdt_eff`), `tools/quant_trunk.py`, `tools/k3q3k.c` | Trunk 30.6 GB (Q4_0) → 23.4 GB. The quantiser is ggml's reference code, byte-identical. Rows not 256 wide (only KDA `f_b_proj`) are stored Q8_0 by a fixed width rule. |
+| **IQ2_XXS routed experts** (2.0625 bits/weight, ggml layout) | `k3_lowbit.inc`, `k3_lowbit_grids.h`, `k3_load.c`, `tools/iq1s_experts.py` | Meets the 2-bit floor. 8.52 MB per expert; 12.53 GB of experts read per token; 702 GB on disk. IQ1_S (1.56 bits) still loads, but is below the floor. |
+| **Q3_K trunk** (3.4375 bits/weight) | `k3_lowbit.inc`, `k3_bind.c`, `k3.h` (`k3_wdt_eff`), `tools/quant_trunk.py`, `tools/k3q3k.c` | Trunk is 23.4 GB (Q4_0: 30.6 GB). The quantiser is ggml's reference C code, byte-identical. Rows not 256 wide (only KDA `f_b_proj`, 1.6 M weights per layer) are stored as Q8_0 by a fixed width rule. |
 | **Q8_0 lm_head**, streamed | `k3_st.c`, `k3_bind.c`, `iq1s_experts.py --lm-head q8_0` | 2.35 GB → 1.25 GB read per token. |
-| **`--experts N`** | `k3_ops.c` (`k3_router`), `k3_run.c` | Runs only the N highest-weight of the top-16 experts. Expert reads × N/16. **Changes the output**; off by default. |
-| **Per-token SSD report** | `k3_run.c` | At startup, from the actual files: GB per token and the time floor at 1 and 2 drives. |
-| **`tools/budget16.py`**, **`tools/cap_agree.py`** | tools | Plan a layout before building it; measure what `--experts N` changes on your own prompts. |
-| DSA, latent KV cache, `--preset 16gb`, expert I/O overlapped with compute | `k3_ops.c`, `k3_cfg.h`, `k3_run.c`, `k3_cache.c` | DSA is what makes it K3.1; the latent cache is 67.6 KB per position (8k context: 0.55 GB); reads of experts run on an I/O thread while the shared expert computes. |
+| **`--preset 16gb`** | `k3_run.c` | RAM plan in section 2; streams the embedding (one 14 KB row per token) and lm_head. |
+| **Trunk streaming** | `k3_trunk.c` | Pins the largest trunk layers that fit and streams the rest through 2 ring slots, reading layer L+1 while layer L computes. |
+| **Expert I/O thread** | `k3_ops.c` (`k3_moe`), `k3_cache.c` | Experts are read in groups of 4 while the shared expert and the already-arrived experts compute. Bit-identical to serial reads (`K3_NO_OVERLAP=1`). |
+| **DSA + latent KV cache** | `k3_ops.c`, `k3_cfg.h` | DSA is what makes it K3.1. The KV cache is 67.6 KB per position (8k context: 0.55 GB). |
+| **`--experts N`** | `k3_ops.c` (`k3_router`), `k3_run.c` | Runs only the N highest-weight of the 16 selected experts. Expert reads × N/16. **Changes the output**; off by default. |
+| **Startup report** | `k3_run.c` | From the actual files: GB read per token and the SSD time at 1 and 2 drives. |
 
-## 2. Seconds per token (arithmetic from `tools/budget16.py`, not measured)
+## 2. Where the OS runs, and how RAM is split
 
-16 GB RAM, `--preset 16gb`. "Desktop" assumes the OS keeps 3.5 GB; "headless" (no desktop session) assumes 1.2 GB, which leaves 2.2 GB more to pin trunk layers. One PCIe 3.0 NVMe sustains about 3.2 GB/s.
+**The OS runs from its own NVMe.** The model files live on separate drives (section 4). While a model runs, the OS drive is read only for the OS's own programs.
 
-| layout | trunk pinned | GB read per token | 1 drive (3.2 GB/s) | 2 drives RAID0 (6.4 GB/s) |
-|---|---|---|---|---|
-| earlier layout: Q4_0 trunk, IQ1_S experts (below the 2-bit floor), bf16 lm_head | 8.3 GB | 34.2 | 10.7 s | 5.3 s |
-| Q4_0 trunk, IQ2_XXS experts, bf16 lm_head | 8.3 GB | 37.2 | 11.6 s | 5.8 s |
-| **Q3_K trunk, IQ2_XXS experts, Q8_0 lm_head** (desktop) | 8.4 GB | 28.7 | 9.0 s | 4.5 s |
-| same, **headless** | 10.6 GB | 26.6 | 8.3 s | **4.2 s** |
-| headless + `--experts 11` (lossy) | 10.6 GB | 22.6 | 7.1 s | 3.5 s |
-| headless + `--experts 8` (lossy) | 10.6 GB | 20.3 | 6.3 s | 3.2 s |
-| *32 GB RAM, same files* | 23.4 GB (all) | 13.8 | 4.3 s | 2.2 s |
-| *32 GB RAM + `--experts 11`* | 23.4 GB (all) | 9.9 | 3.1 s | 1.5 s |
+**In RAM, the OS is excluded before the engine plans anything.**
+
+`--preset 16gb` starts from Linux's `MemAvailable`: the RAM the kernel can hand out after the kernel, services, desktop and every running program have taken theirs. That is `MemTotal − MemAvailable`, and the engine never counts it. From `MemAvailable` it then takes:
+
+| Reserve | Size | What it is |
+|---|---|---|
+| OS page cache | max(1 GB, 5% of `MemAvailable`) | Left free so the OS's programs and libraries stay in RAM instead of being re-read from the OS drive |
+| Scratch, index, buffers | 1.5 GB | Activations, safetensors index, I/O buffers |
+| KDA state | 0.45 GB | 69 layers × 96 heads × 128 × 128 floats |
+| KV cache | 0.6 GB | about 8.8k positions × 67.6 KB |
+| Expert cache | 0.40 GB | 17 slots of IQ2_XXS need 0.15 GB |
+| **Trunk** | **everything left** | 2 ring slots, the rest pinned (largest layers first) |
+
+Measure your own numbers before relying on any table here:
 
 ```bash
-python3 tools/budget16.py --os-gb 1.2 --drives 2            # any row above; see --help
+free -h                                   # "used" = what the OS and programs take
+grep MemAvailable /proc/meminfo           # in kB; this is what the engine starts from
+python3 tools/budget16.py --avail-gb 14.6 --drives 2      # your measured MemAvailable in GB
 ```
 
-- These are SSD floors. CPU work overlaps them: the trunk ring reads layer L+1 while layer L computes, and expert reads run on an I/O thread.
-- Why RAM goes to the trunk and not to an expert cache. These were measured on Kimi K3, which has the same 896-expert, top-16 MoE, by the project this engine is derived from:
+Example splits on 16 GB. The OS figures are **assumptions**; replace them with your `free -h` output.
+
+| Session | OS + programs | MemAvailable | OS page cache | Scratch + KDA + KV | Expert cache | Trunk pinned |
+|---|---|---|---|---|---|---|
+| Desktop session, nothing else open (assumed) | 3.5 GB | 12.5 GB | 1.0 GB | 2.55 GB | 0.40 GB | 8.0 GB (+ ring) |
+| Headless: `sudo systemctl isolate multi-user.target` (assumed) | 1.2 GB | 14.8 GB | 1.0 GB | 2.55 GB | 0.40 GB | 10.3 GB (+ ring) |
+
+**Swap.** The pinned trunk is ordinary memory, not `mlock`ed.
+
+- **With swap enabled:** opening another program mid-run makes Linux write trunk pages to swap and read them back as small random reads. That is slow, and it wears whichever drive holds the swap.
+- **Run with swap off:** `sudo swapoff -a` (re-enable with `sudo swapon -a`), and don't open other programs while `bin/k3` runs.
+- **What happens instead with swap off:** a program that needs more RAM than is left is killed by the kernel's out-of-memory killer. That is usually `bin/k3`, the largest process; the OS itself keeps running.
+
+## 3. Seconds per token
+
+From `tools/budget16.py`; arithmetic, not timed on the target machine.
+
+- **SSD read speed:** 3.2 GB/s per PCIe 3.0 NVMe.
+- **CPU work:** 18.1 core-seconds per token, **measured** with `tools/bench_decode_layers.c` for this exact layout at 8,192 context, on the 2.1 GHz Xeon these patches were built on (section 8). Spread over 8 cores: 2.26 s.
+- **Range in the table:** low end = SSD time fully hidden behind CPU (or vice versa); high end = SSD + CPU with no overlap.
+
+| Layout | Trunk pinned | GB read per token | 1 drive | 2 drives (RAID0) |
+|---|---|---|---|---|
+| earlier: Q4_0 trunk, IQ1_S experts (below 2 bits), bf16 lm_head, desktop | 7.9 GB | 34.6 | 10.8–13.1 s | 5.4–7.7 s |
+| Q4_0 trunk, IQ2_XXS experts, bf16 lm_head, desktop | 7.9 GB | 37.6 | 11.7–14.0 s | 5.9–8.1 s |
+| **Q3_K trunk, IQ2_XXS experts, Q8_0 lm_head, desktop** | 8.0 GB | 29.1 | 9.1–11.4 s | 4.5–6.8 s |
+| **same, headless** | 10.3 GB | 26.8 | 8.4–10.6 s | **4.2–6.5 s** |
+| headless + `--experts 11` (lossy) | 10.3 GB | 22.9 | 7.2–9.2 s | 3.6–5.6 s |
+| headless + `--experts 8` (lossy) | 10.3 GB | 20.5 | 6.4–8.3 s | 3.2–5.1 s |
+| *32 GB RAM, headless* | 23.4 GB (all) | 13.8 | 4.3–6.6 s | 2.3–4.4 s |
+| *32 GB RAM, headless, `--experts 11`* | 23.4 GB (all) | 9.9 | 3.1–5.1 s | 2.0–3.5 s |
+
+- On 16 GB, **13.0 of the 26.8 GB read per token is trunk that did not fit in RAM**. More RAM is the only change that removes it without changing the output.
+- With 32 GB and 2 drives, the CPU (about 2.0–2.3 s) becomes the limit instead of the SSD.
+- **Why RAM goes to the trunk, not an expert cache.** These were measured on Kimi K3 (same 896-expert, top-16 MoE) by the project this engine is derived from:
   - **Expert cache:** 0.0% true hits at every budget up to 64 GB, because the router is trained to spread load evenly.
   - **RAM split:** at 128 GB, giving RAM to the trunk first ran 1.69× faster than giving it to the cache first.
-  - **Trunk quantisation:** on 31 attention tensors, int4 weight-reconstruction error was 17.4% against 0.96% for int8. That is why the trunk is 3.4 bits (Q3_K) with per-16 scales and not plain 2-bit.
-- On 16 GB, **the trunk that does not fit in RAM is the largest single cost**: 12.8 GB of the 26.6. More RAM removes it entirely, and is the only change that does so without changing the output.
+  - **Trunk quantisation:** on 31 attention tensors, int4 weight error was 17.4% against 0.96% for int8. That is why the trunk is 3.4 bits with a scale per 16 weights, not plain 2-bit.
 
-## 3. Drives: where the files go
+## 4. Drives
 
-The two model drives only help if they do not share the chipset link.
+**Where each piece goes:**
+- the OS on its NVMe;
+- the model on the two 512 GB NVMe drives, striped (RAID0);
+- SATA SSDs (~0.53 GB/s each) are too slow for the model.
 
-**Check the layout first.** On Z490 with a 10th-gen CPU, every M.2 slot and SATA port hangs off the chipset. All of them share one DMI 3.0 link (about 3.9 GB/s), including the OS drive. The CPU's own 16 PCIe lanes go to the x16-size slots, and the 10700K's built-in graphics leaves them free. A 10700**KF** has no built-in graphics, so a GPU would take those lanes.
+**The rule:** at most **one** model drive may sit behind the chipset.
+
+- **The chipset link:** on Z490 / B460 / H470 boards with a 10th-gen CPU, the M.2 slots and SATA ports are wired to the chipset. The chipset reaches the CPU over one DMI 3.0 link (about 3.9 GB/s), shared by everything behind it. One NVMe behind it gets ~3.2–3.5 GB/s, because the OS drive is nearly idle during a run; two model drives behind it share that single ~3.9 GB/s.
+- **The CPU lanes:** the CPU's own 16 PCIe lanes go to the x16-size slot(s). The 10700K's built-in graphics leaves them free. A 10700**KF** needs a graphics card, which takes them.
+- **Check your board manual.** Some Z490 boards have an M.2 slot wired to the CPU that only works with 11th-gen CPUs.
+
+| Board | Model drive A | Model drive B | Read speed |
+|---|---|---|---|
+| Two CPU x16-size slots that run x8/x8 (many Z490) | M.2-to-PCIe x4 adapter in CPU slot 1 | adapter in CPU slot 2 | ~6.4 GB/s |
+| One CPU x16 slot (B460 / H470, some Z490) | adapter in the CPU x16 slot | a chipset M.2 slot | ~6.4 GB/s |
+| Both in chipset M.2 slots | chipset | chipset | ~3.5–3.9 GB/s total: no gain |
+
+Check after installing:
 
 ```bash
-lsblk -d -o NAME,TRAN,MODEL,SIZE                    # TRAN: nvme or sata (SATA ~0.53 GB/s: do not use)
+lsblk -d -o NAME,TRAN,MODEL,SIZE                    # TRAN must be nvme for model drives
 for d in /sys/block/nvme*; do echo "$d -> $(readlink -f $d/device | grep -o '0000:00:[0-9a-f.]*' | head -1)"; done
-#   00:01.x = CPU lanes      00:1b.x / 00:1c.x / 00:1d.x = chipset (shares DMI with the OS drive)
-sudo lspci -vv | grep -E 'Non-Volatile|LnkSta:'     # want Speed 8GT/s, Width x4 on each model drive
+#   00:01.x = CPU lanes      00:1b.x / 00:1c.x / 00:1d.x = chipset
+sudo lspci -vv | grep -E 'Non-Volatile|LnkSta:'     # want Speed 8GT/s, Width x4
 ```
 
-**Recommended layout:**
-
-- OS on the existing NVMe.
-- The two 512 GB NVMe drives on M.2-to-PCIe x4 adapter cards, one in each CPU-wired x16-size slot (x8/x8).
-- The two model drives striped (RAID0):
+Stripe the two model drives (this erases them):
 
 ```bash
 sudo mdadm --create /dev/md0 --level=0 --raid-devices=2 --chunk=512K /dev/nvme1n1 /dev/nvme2n1
@@ -69,21 +127,23 @@ sudo mdadm --detail --scan | sudo tee -a /etc/mdadm/mdadm.conf && sudo update-in
 sudo fio --name=t --filename=/dev/md0 --direct=1 --rw=randread --bs=1M --iodepth=32 --runtime=30 --readonly
 ```
 
-Why RAID0 needs no engine change:
+How the stripe behaves:
 
-- Expert and trunk reads are O_DIRECT, 1 MiB chunks, many in flight.
-- With a 512 KB stripe, each 1 MiB read is split across both drives, so both work on every layer.
-- RAID0 loses everything if one drive fails. Here that costs only a re-conversion, because the OS and your files are on the other drive.
+- Reads are O_DIRECT, 1 MiB chunks, many in flight. With a 512 KB stripe each read is split across both drives.
+- RAID0 runs at about 2 × the slower drive.
+- If one drive fails the array is lost. Only a re-conversion is lost; the OS is on its own drive.
 
-| data | size | location |
+| Data | Size | Location |
 |---|---|---|
-| expert files (`experts-layer*.safetensors`), `model-level.safetensors`, `config.json` | 702 GB + 2.4 GB | `/models/k31` |
-| Q3_K trunk (`trunk.bin`, `trunk.json`) | 23.4 GB | `/models/k31_trunk_q3k` (16 GB: re-read every token, keep it off the OS drive) |
-| swap | – | never on `/models`; swap writes wear the drives far more than reads |
+| Expert files, `model-level.safetensors`, `config.json` | 702 GB + 2.4 GB | `/models/k31` |
+| Q3_K trunk (`trunk.bin`, `trunk.json`) | 23.4 GB | `/models/k31_trunk_q3k`. Streamed every token on 16 GB, so keep it off the OS drive |
+| Swap | – | Off during runs (section 2). Never on `/models` |
 
 The 1,024 GB array holds IQ2_XXS experts at 69% full. Q2_K experts (894 GB) would be 87% full; IQ3_XXS (1,042 GB) does not fit.
 
-## 4. Producing the files
+## 5. Producing the files
+
+These steps run once, offline, before inference. They need python3 + numpy, not PyTorch.
 
 ```bash
 # 1. trunk: pack the non-expert tensors per layer from the official checkpoint, then Q3_K
@@ -102,31 +162,37 @@ python3 tools/quant_trunk.py /data/k31_trunk_bf16 /models/k31_trunk_q3k --type q
 
 # 3. lay the experts out for the engine (one read per expert) and quantise lm_head to Q8_0.
 #    The GGUF (~715 GB) and the output (702 GB) do not fit on 1 TB together: fetch a few
-#    GGUF shards, convert, delete them, repeat. --keep-going skips layers that are not in
-#    the shards present yet or are already converted; each layer file is written
-#    atomically (.part, then rename).
+#    GGUF shards, convert, delete them, repeat. --keep-going skips layers not in the shards
+#    present yet or already converted; each layer file is written atomically.
 python3 tools/iq1s_experts.py --gguf /scratch/k31-iq2xxs-00001-of-000NN.gguf \
         --hf /data/Kimi-K3.1-Pro --out /models/k31 --lm-head q8_0 --keep-going
 ```
 
-- `iq1s_experts.py` copies the GGUF's IQ2_XXS bytes and never re-quantises.
-- It refuses expert tensors of any other type except IQ1_S.
-- It refuses layers whose gate, up and down types differ.
+`iq1s_experts.py` copies the GGUF's IQ2_XXS bytes and never re-quantises. It refuses:
+- expert tensors of any other type except IQ1_S;
+- layers whose gate, up and down types differ;
+- truncated reads.
 
-## 5. Running
+## 6. Running
 
 ```bash
 make i7-10700k                                    # Skylake ISA: AVX2/FMA/F16C, no AVX-512
-sudo systemctl isolate multi-user.target          # optional: headless frees ~2 GB for pinning
+sudo systemctl isolate multi-user.target          # optional: no desktop, ~2 GB more trunk pinned
+sudo swapoff -a                                   # section 2
 OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores OMP_WAIT_POLICY=passive \
 ./bin/k3 /models/k31 --trunk /models/k31_trunk_q3k --preset 16gb --incremental --chat
 ```
 
-The run prints `per token from SSD: X GB = trunk ... + lm_head ... + experts ...` and the floor at 3.2 and 6.4 GB/s.
+At startup the program prints two lines:
 
-- If measured seconds per token are close to the floor, storage is the limit.
-- If they are well above it, measure the CPU (section 8).
-- `OMP_WAIT_POLICY=passive` keeps idle threads asleep while they wait for the SSD, instead of spinning at full power. It costs under 0.2% of time per token.
+- `16gb budget: … GB available (the OS and running programs already excluded) …`: the RAM split.
+- `per token from SSD: X GB = trunk … + lm_head … + experts …`: with the SSD time at 3.2 and 6.4 GB/s.
+
+What to read from them:
+
+- **Measured s/token close to the SSD time:** storage is the limit.
+- **Measured s/token well above it:** check CPU time (section 8).
+- **`OMP_WAIT_POLICY=passive`:** threads sleep while waiting for the SSD instead of spinning at full power. Cost: thread wake-up latency, estimated (not measured) at ~15 ms per token, under 0.5% at 4 s per token.
 
 ### `--experts N` (lossy)
 
@@ -139,12 +205,12 @@ The run prints `per token from SSD: X GB = trunk ... + lm_head ... + experts ...
 1. The router still picks the top 16 experts.
 2. Only the N with the highest weights run.
 3. They keep the weights they had among the 16; the normalisation stays the trained one.
-4. Expert reads scale by N/16.
+4. Expert reads and expert CPU time scale by N/16.
 
 **What it costs in quality:** no published measurement exists for Kimi K3/K3.1.
 
-- On other fine-grained MoEs, keeping about 2/3 of the chosen experts (11 of 16) kept about 99% of benchmark scores.
-- Halving them cost under 1 point on large Qwen MoEs.
+- In 2026 preprints on other fine-grained MoEs, keeping 2/3 of the chosen experts kept 98.8% of benchmark scores.
+- Halving them cost 0.35–0.80 points on large Qwen MoEs.
 - Generation tasks (code, math) degrade first.
 
 Measure on your own prompts before keeping it:
@@ -154,73 +220,91 @@ python3 tools/cap_agree.py /models/k31 --trunk /models/k31_trunk_q3k --prompts m
         --caps 11,8 --gen 48 -- --preset 16gb --incremental
 ```
 
-## 6. Verification (`make test`, all pass)
+## 7. Verification (`make test`, all pass)
 
 - **Kernels** (`tests/unit/test_qblock.c`):
   - Q3_K and IQ2_XXS decode is bit-identical to ggml's `dequantize_row_q3_K` / `dequantize_row_iq2_xxs`, on blocks quantised by ggml (fixtures `tests/fixtures/q3k_ggml.bin`, `iq2xxs_ggml.bin`).
   - The kernels match a dequantised reference to 6e-8.
   - Q3_K-tagged 128-wide rows run as Q8_0.
   - Scalar build and AVX2 build: identical output digest.
-- **Quantiser:** `tools/k3q3k.c` output is byte-identical to ggml's `quantize_row_q3_K_ref`. Checked against `ggml-quants.c` on 3.7M weights with all-zero and tiny groups.
+- **Quantiser:** `tools/k3q3k.c` output is byte-identical to ggml's `quantize_row_q3_K_ref`. Checked against ggml on 3.7 M weights, including all-zero and tiny groups.
 - **Q3_K trunk end to end** (`test_q3k_e2e.py`):
-  - 17 matrix kinds are Q3_K and only `f_b_proj` is Q8_0.
+  - 17 matrix kinds are Q3_K; only `f_b_proj` is Q8_0.
   - Float activations: the engine matches a PyTorch emulation (independent numpy Q3_K decoder) to 3.6e-6.
   - Int8 activations: same argmax.
-- **16 GB layout end to end** (`test_16gb_e2e.py`): IQ2_XXS experts from a GGUF, Q3_K trunk, Q8_0 lm_head, `--ultra-low-memory`.
+- **16 GB layout end to end** (`test_16gb_e2e.py`): IQ2_XXS experts from a GGUF, Q3_K trunk, Q8_0 lm_head, streamed mode.
   - Float activations: matches emulation to 2.2e-6.
   - Int8 activations: same argmax.
-  - `--experts 1` of top-2: matches an emulation that drops the lower-weight expert, to 1.5e-6, and differs from the uncapped run.
-  - `--experts` equal to top-k: bit-identical to no cap.
-- **Still passing:** the K3.1 DSA oracle, the K3 oracle, the Q8_0 / Q4_0 / IQ1_S paths and the DSA negative control.
+  - `--experts 1` of top-2: matches its emulation to 1.5e-6 and differs from the uncapped run.
+  - `--experts` = top-k: bit-identical to no cap.
+- **Also checked:** the K3.1 DSA oracle (20/20 tokens, logits within 1.2e-5), the K3 oracle, Q8_0 / Q4_0 / IQ1_S, and the dense-attention negative control.
+- **Which tests need PyTorch:** the end-to-end legs use it as the independent reference. Without it they print `NOT RUN` and the C tests still run. Inference never uses Python.
 
-## 7. Not verified, not done
-
-- **Real K3.1 Pro weights:** tensor names in a real K3.1 IQ2_XXS GGUF, `pack_trunk.py` on the K3.1 shard layout.
-- **Quality on the real model:** Q3_K trunk (no imatrix) plus IQ2_XXS experts. On synthetic expert rows, output error was Q3_K 15–17%, IQ2_XXS 33–38%, IQ1_S 48–55%. That shows which format is better, not perplexity.
-- **Speed on the 10700K and the drives:** everything in section 2 is arithmetic.
-- **Not built:**
-  - an IQ3_XXS trunk: needs an imatrix and ggml's grid search;
-  - pinning the Q8_0 lm_head when RAM allows (saves 1.25 GB per token on 32 GB);
-  - `--spec` under `--ultra-low-memory`: verifying k drafts loads the union of their experts, about 1 + 0.98k times the bytes, so it is slower than serial decode unless most drafts are accepted.
-
-## 8. i7-10700K: build, CPU work per token, tuning
+## 8. CPU (i7-10700K)
 
 ### Build
 
 The i7-10700K (Comet Lake) has the Skylake ISA: AVX2, FMA, F16C, BMI2, **no AVX-512, no VNNI**.
 
-- `make i7-10700k` (`-march=skylake -mtune=skylake`) builds the right ISA.
+- `make i7-10700k` (`-march=skylake -mtune=skylake`) builds the right ISA; I checked the binary contains no `zmm` or mask-register instructions.
 - On the 10700K itself, plain `make` gives the same result.
-- `make i7-10700k` matters when building on a newer machine: a `-march=native` binary from an AVX-512 host can crash with an illegal instruction on a 10700K.
 
-### Kernel speed, single thread
+### CPU time per decode token, this layout
 
-Measured on the 2.1 GHz build host (not a 10700K), best of 15 runs, Skylake codegen:
+`tools/bench_decode_layers.c`: weights in RAM, 2 threads, on the 2.1 GHz Xeon these patches were built on (not a 10700K).
 
-| kernel | shape | time | weights/s |
+| Part | ms per token (context 512 / 8,192) |
+|---|---|
+| 24 DSA layers | 873 / 1,391 |
+| 69 KDA layers | 2,808 |
+| 92 × 16 IQ2_XXS experts | 3,273 |
+| 92 × shared expert + latent down/up (Q3_K) | 1,492 |
+| lm_head (Q8_0) | 71 |
+| **Total** | **8.52 / 9.03 s wall = 17.0 / 18.1 core-seconds** |
+
+- On 8 cores at this host's per-core speed that is 2.1–2.3 s per token. The 10700K at up to 4.7 GHz may be faster per core; measure it there.
+- The routed experts are 36% of the CPU time, so `--experts N` cuts CPU time too.
+
+### Kernel speed, single thread (same host)
+
+| Kernel | Shape | Time | Weights/s |
 |---|---|---|---|
 | Q4_0 trunk | 4096 × 7168 | 2.44 ms | 12.0 G |
 | **Q3_K trunk** | 4096 × 7168 | 4.41 ms | 6.7 G |
 | IQ1_S expert | 3072 × 3584 | 2.67 ms | 4.1 G |
 | **IQ2_XXS expert** | 3072 × 3584 | 1.32 ms | 8.3 G |
 
-- **Per token, CPU only:** the Q3_K trunk (54.4 B weights) plus 16 × 92 IQ2_XXS experts (48.6 B) is about 14 core-seconds at this host's speed. On 8 cores that is about 1.8 s, below the 4.2 s SSD floor of the 2-drive 16 GB layout.
-- **Q3_K vs Q4_0:** Q3_K costs 1.8× more CPU than Q4_0 per weight and saves 24% of the bytes. On 16 GB the bytes win.
-- **IQ2_XXS codebook:** loaded with four scalar loads, no `vpgather`, so the Gather Data Sampling ("Downfall") microcode on the 10700K does not slow it.
+- **Q3_K vs Q4_0:** Q3_K costs 1.8× the CPU of Q4_0 per weight and saves 24% of the bytes. On 16 GB the bytes matter more.
+- **IQ2_XXS codebook:** loaded with scalar loads, no `vpgather`, so the 10700K's Gather Data Sampling ("Downfall") microcode does not slow it.
 
-### Measure on the 10700K
+### Measure on your machine
 
 ```bash
+make bench                                                    # every kernel, your cores
+gcc -O3 -march=skylake -fopenmp -ffp-contract=off -Iinclude -Iinclude/k3 \
+    tools/bench_decode_layers.c build/src/core/k3_ops.o -lm -o bench_decode_layers
+OMP_NUM_THREADS=8 ./bench_decode_layers 512 8192              # CPU per token on your CPU
+python3 tools/budget16.py --avail-gb <MemAvailable GB> --drives 2 --cpu-core-s <measured>
 sudo fio --name=t --filename=/dev/md0 --direct=1 --rw=randread --bs=1M --iodepth=32 --runtime=30 --readonly
-OMP_NUM_THREADS=8  ./bin/k3 /models/k31 --trunk /models/k31_trunk_q3k --preset 16gb --ids 1,2,3 --gen 8
-OMP_NUM_THREADS=4  ./bin/k3 /models/k31 --trunk /models/k31_trunk_q3k --preset 16gb --ids 1,2,3 --gen 8
-#   same s/token at 4 and 8 threads -> storage-bound: keep 4 (less heat, same speed)
 sudo turbostat --quiet --show Busy%,Bzy_MHz,PkgWatt,PkgTmp -i 5
 sudo nvme smart-log /dev/nvme1 | grep -Ei 'temperature|warning_temp_time|percentage_used'
 ```
 
-### Hardware rules that keep the machine at stock
+If s/token is the same at `OMP_NUM_THREADS=4` and `=8`, storage is the limit: keep 4 for less heat.
 
-- **CPU power:** keep Intel's limits for the 10700K (125 W PL1, 229 W PL2, 56 s). Turn off "Multi-Core Enhancement" or "unlimited power" in the BIOS. Decode is storage-bound, so this costs no speed.
-- **RAM:** two DIMMs (dual channel). XMP at the DIMMs' rated profile is fine; do not tighten tREFI or tRFC.
-- **NVMe:** a heatsink on every model drive. A Gen3 drive without one reaches 70 °C in minutes of sustained reads, and throttling shows up directly as slower tokens. Check `warning_temp_time` and `percentage_used` monthly.
+### Keeping the hardware at stock
+
+- **CPU power:** Intel's limits for the 10700K (125 W PL1, 229 W PL2, 56 s). Turn off "Multi-Core Enhancement" or "unlimited power" in the BIOS.
+- **RAM:** two DIMMs (dual channel). XMP at the DIMMs' rated profile; do not tighten tREFI or tRFC.
+- **NVMe:** a heatsink on every model drive. A Gen3 drive without one reaches 70 °C within minutes of sustained reads, and throttling directly slows tokens. Check `warning_temp_time` and `percentage_used` monthly.
+
+## 9. Not verified, not done
+
+- **Real K3.1 Pro weights:** tensor names in a real K3.1 IQ2_XXS GGUF, and `pack_trunk.py` on the K3.1 shard layout.
+- **Quality on the real model:** Q3_K trunk (no imatrix) plus IQ2_XXS experts. On synthetic expert rows, output error was Q3_K 15–17%, IQ2_XXS 33–38%, IQ1_S 48–55%. That shows which format is better, not perplexity.
+- **Timing on the 10700K and these drives:** sections 3 and 8 are arithmetic plus a CPU measurement on a different host.
+- **Not built:**
+  - `mlock` of the pinned trunk;
+  - an IQ3_XXS trunk (needs an imatrix and ggml's grid search);
+  - pinning the Q8_0 lm_head when RAM allows (saves 1.25 GB per token on 32 GB);
+  - `--spec` under `--preset 16gb`: verifying k drafted tokens reads the union of their experts, about 1 + 0.98k times the expert bytes, so it is slower than plain decoding unless most drafts are accepted.

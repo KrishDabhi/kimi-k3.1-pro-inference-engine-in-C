@@ -21,7 +21,9 @@ The first release under this name. Derived from kimi-k3-in-c 2.0.0 (Kimi K3, bf1
 ### Runtime
 
 - **`--preset 16gb`:**
-  - Reserves fixed costs.
+  - Starts from `MemAvailable`, so the OS and running programs are excluded.
+  - Leaves max(1 GB, 5%) of it free for the OS page cache.
+  - Reserves 2.55 GB for scratch, KDA state and KV cache.
   - Keeps a minimal expert cache.
   - Pins trunk layers with all remaining RAM.
   - Streams the embedding and lm_head.
@@ -41,7 +43,8 @@ The first release under this name. Derived from kimi-k3-in-c 2.0.0 (Kimi K3, bf1
 
 - `quant_trunk.py --type q3_k`
 - `iq1s_experts.py` (IQ2_XXS, `--lm-head q8_0`, `--keep-going`)
-- `budget16.py`
+- `budget16.py`: RAM split, GB per token, s/token range (SSD and measured CPU)
+- `bench_decode_layers.c`: CPU time of one decode token in this layout (18.1 core-seconds at 8,192 context, 2.1 GHz Xeon)
 - `cap_agree.py`
 - `make bench`
 
