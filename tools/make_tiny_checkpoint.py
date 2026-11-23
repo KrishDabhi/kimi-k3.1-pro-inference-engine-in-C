@@ -202,7 +202,7 @@ K31_DSA = {"dsa_layers": [4, 8, 12, 13], "index_num_heads": 8, "index_head_dim":
 
 
 def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = False,
-          iq1s_dims: bool = False, experts: int = 0, topk: int = 0):
+          iq1s_dims: bool = False, experts: int = 0, topk: int = 0, q3k_dims: bool = False):
     torch.manual_seed(seed)
     kw = dict(moe_intermediate_size=64)
     if k31:
@@ -211,6 +211,14 @@ def build(seed: int, k31: bool = False, qdims: bool = False, gentle: bool = Fals
         # every trunk matrix's input width a multiple of 32, so the whole trunk can be
         # block-quantised (Q8_0 / Q4_0): f_b_proj reads kda_head_dim
         kw["kda_head_dim"] = 32
+    if q3k_dims:
+        # Q3_K blocks are 256 weights: every trunk matmul input width a multiple of 256
+        # (hidden, q/kv LoRA ranks, heads*v_dim, KDA heads*head_dim, latent, MLP widths),
+        # EXCEPT f_b_proj, which reads kda_head_dim = 64 and so exercises the Q8_0
+        # fallback for non-256-wide rows (K3.1's f_b_proj is 128 wide)
+        kw.update(hidden_size=256, q_lora_rank=256, kv_lora_rank=256, v_head_dim=64,
+                  kda_head_dim=64, routed_expert_hidden_size=256, moe_intermediate_size=256,
+                  intermediate_size=256)
     if iq1s_dims:
         # IQ1_S blocks are 256 weights: the expert input widths (latent, moe_inter)
         # must be multiples of 256, as they are in K3 (3584, 3072)
@@ -283,12 +291,15 @@ def main():
                     help="plain std-0.02 init (non-chaotic), for quantisation comparisons")
     ap.add_argument("--iq1s-dims", action="store_true",
                     help="latent and moe_inter 256, so experts can be IQ1_S")
+    ap.add_argument("--q3k-dims", action="store_true",
+                    help="trunk matmul widths multiples of 256 (Q3_K), f_b_proj 64 (Q8_0 fallback)")
     ap.add_argument("--experts", type=int, default=0, help="override num_experts")
     ap.add_argument("--topk", type=int, default=0, help="override num_experts_per_token")
     a = ap.parse_args()
 
     os.makedirs(a.out_dir, exist_ok=True)
-    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle, a.iq1s_dims, a.experts, a.topk)
+    cfg, model = build(a.seed, a.k31, a.qdims, a.gentle, a.iq1s_dims, a.experts, a.topk,
+                       a.q3k_dims)
     ids = [int(v) for v in a.prompt_ids.split(",") if v != ""]
     print("model: hidden %d, layers %d, vocab %d, experts %d, moe_inter %d" %
           (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size,

@@ -257,9 +257,19 @@ void   k3_mla(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
  *
  * idx and w are written in DESCENDING score order. Fills at most topk entries.
  */
-void k3_router(int *idx, float *w, const float *x, const float *W,
+/* Returns the number of experts to RUN: topk, or the cap set by k3_set_expert_cap().
+ * Slots [returned, topk) hold idx -1 and weight 0. */
+int  k3_router(int *idx, float *w, const float *x, const float *W,
                const float *bias, int hidden, int n_experts, int topk,
                int renorm, float routed_scale);
+/* Run only the n highest-scoring of the topk selected experts per token and layer
+ * (n <= 0 or n >= topk: all of them, the model as trained). Selection is unchanged; the
+ * dropped experts are simply not run, and the kept ones keep the weights they had among
+ * all topk (the renormalisation denominator stays the trained top-k's), so the mixture
+ * is the trained one minus the dropped terms. This CHANGES THE OUTPUT; it is the only
+ * lever that cuts routed-expert bytes per token (16 -> n), and is off by default. */
+void k3_set_expert_cap(int n);
+int  k3_expert_cap(void);
 
 /* AttnRes aggregation over nsrc sources of width n.
  *   keys   = RMSNorm(sources)            normalised
@@ -286,7 +296,7 @@ void k3_attn_res(float *out, const float *src, const float *fold,
  * never emitted directly and it carries no exactness contract, which is what lets it use
  * a fast, non-deterministic kernel. Each row is stored inline as [f32 scale][int8 * in],
  * so a matrix stays a single tagged pointer. Never tagged on the exact model. */
-enum { K3_WF32 = 0, K3_WBF16 = 1, K3_WI8 = 2, K3_WQ8_0 = 3, K3_WQ4_0 = 4 };
+enum { K3_WF32 = 0, K3_WBF16 = 1, K3_WI8 = 2, K3_WQ8_0 = 3, K3_WQ4_0 = 4, K3_WQ3_K = 5 };
 
 /* K3_WQ8_0 / K3_WQ4_0: block-quantised trunk weights in ggml's exact block layouts, so a
  * GGUF Q8_0 / Q4_0 tensor's bytes can be used as they are:
@@ -303,10 +313,28 @@ enum { K3_WF32 = 0, K3_WBF16 = 1, K3_WI8 = 2, K3_WQ8_0 = 3, K3_WQ4_0 = 4 };
 void k3_matmul_q8_0(float *y, const float *x, const void *W, int in, int out);
 void k3_matmul_q4_0(float *y, const float *x, const void *W, int in, int out);
 void k3_dequant_blocks(float *dst, const void *src, int wdt, int64_t n);
+/* K3_WQ3_K: ggml's Q3_K, 3.4375 bits/weight, 110 bytes per 256 weights (written by
+ * tools/quant_trunk.py --type q3_k, byte-identical to ggml quantize_row_q3_K_ref):
+ *   uint8 hmask[32] | uint8 qs[64] | uint8 scales[12] (16 x 6-bit) | fp16 d
+ * Q3_K needs rows that are whole 256-weight blocks. A layer tagged K3_WQ3_K stores every
+ * matmul weight whose row width is a multiple of 256 as Q3_K and the rest as Q8_0 (in
+ * K3.1 only the KDA f_b_proj, 128 wide, 1.6M weights per layer). The rule is a pure
+ * function of the row width, applied identically by the quantiser and by k3_wdt_eff()
+ * below, so one per-layer tag still describes every matrix. */
+void k3_matmul_q3k(float *y, const float *x, const void *W, int in, int out);
+void k3_dequant_q3k(float *dst, const void *src, int64_t n);
+static inline int k3_wdt_eff(int wdt, int in)
+{
+    return (wdt == K3_WQ3_K && (in % 256) != 0) ? K3_WQ8_0 : wdt;
+}
 /* IQ1_S routed experts (1.5625 bits/weight, ggml block layout, see k3_ops.c). `in` must be
  * a multiple of 256 (K3 / K3.1: latent 3584 = 14 x 256, moe_inter 3072 = 12 x 256). */
 void k3_matmul_iq1s(float *y, const float *x, const void *W, int in, int out);
 void k3_dequant_iq1s(float *dst, const void *src, int64_t n);
+/* IQ2_XXS routed experts (2.0625 bits/weight, ggml block layout, 66 bytes per 256: fp16 d,
+ * uint16 qs[32]; see k3_lowbit.inc). `in` must be a multiple of 256. */
+void k3_matmul_iq2xxs(float *y, const float *x, const void *W, int in, int out);
+void k3_dequant_iq2xxs(float *dst, const void *src, int64_t n);
 /* IEEE half -> float, exact, no F16C dependency. */
 static inline float k3_f16f(uint16_t h)
 {
@@ -345,7 +373,9 @@ void k3_matmul_q8(float *y, const float *x, const void *W, int in, int out);
 static inline void k3_mmw(float *y, const float *x, const void *W, int wdt,
                           int in, int out)
 {
+    wdt = k3_wdt_eff(wdt, in);
     if (wdt == K3_WBF16)       k3_matmul_bf16(y, x, (const uint16_t *)W, in, out);
+    else if (wdt == K3_WQ3_K)  k3_matmul_q3k(y, x, W, in, out);
     else if (wdt == K3_WQ8_0)  k3_matmul_q8_0(y, x, W, in, out);
     else if (wdt == K3_WQ4_0)  k3_matmul_q4_0(y, x, W, in, out);
     else if (wdt == K3_WI8)    k3_matmul_q8(y, x, W, in, out);
@@ -357,6 +387,8 @@ static inline void k3_mmw(float *y, const float *x, const void *W, int wdt,
 static inline size_t k3_wsz(int wdt) { return wdt == K3_WBF16 ? 2u : 4u; }
 static inline size_t k3_row_bytes(int wdt, int in)
 {
+    wdt = k3_wdt_eff(wdt, in);
+    if (wdt == K3_WQ3_K) return (size_t)(in / 256) * 110u;
     if (wdt == K3_WQ8_0) return (size_t)(in / K3_QK) * 34u;
     if (wdt == K3_WQ4_0) return (size_t)(in / K3_QK) * 18u;
     return wdt == K3_WI8 ? (size_t)4 + (size_t)in : (size_t)in * k3_wsz(wdt);
@@ -382,8 +414,9 @@ static inline size_t k3_row_bytes(int wdt, int in)
  */
 /* Routed-expert storage formats. MXFP4 is the released checkpoint's QAT format;
  * IQ1_S is ggml's 1.5625-bit format (weight_iq1s tensors, written by
- * tools/iq1s_experts.py), 2.7x fewer bytes per expert. */
-enum { K3_EXP_MXFP4 = 0, K3_EXP_IQ1S = 1 };
+ * tools/iq1s_experts.py), 2.7x fewer bytes per expert. IQ2_XXS is ggml's 2.0625-bit
+ * format (weight_iq2xxs tensors, tools/iq1s_experts.py --type iq2_xxs), 2.06x fewer. */
+enum { K3_EXP_MXFP4 = 0, K3_EXP_IQ1S = 1, K3_EXP_IQ2XXS = 2 };
 
 typedef struct {
     const unsigned char *p1, *s1;        /* w1 gate, packed and E8M0 scales           */
@@ -652,6 +685,7 @@ static inline void k3_expert_mm(float *y, const float *x, const unsigned char *p
                                 const unsigned char *s, int fmt, int in, int rows)
 {
     if (fmt == K3_EXP_IQ1S) k3_matmul_iq1s(y, x, p, in, rows);
+    else if (fmt == K3_EXP_IQ2XXS) k3_matmul_iq2xxs(y, x, p, in, rows);
     else                    k3_matmul_mxfp4(y, x, p, s, in, rows, K3_MXFP4_GROUP);
 }
 

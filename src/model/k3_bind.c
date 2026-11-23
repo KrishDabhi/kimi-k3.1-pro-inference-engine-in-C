@@ -84,6 +84,13 @@ static int64_t plan_resolve(Plan *p, const K3St *s)
             p->bad++;
             continue;
         }
+        if (q->t->dtype == K3_DT_Q8_0) {
+            fprintf(stderr, "k3_bind: %s is Q8_0, which only the streamed 16 GB mode "
+                            "(--ultra-low-memory / --preset 16gb) reads; this mode holds it "
+                            "resident and needs BF16\n", q->name);
+            p->bad++;
+            continue;
+        }
         const int64_t have = k3_st_numel(q->t);
         /* The check that earns its keep: a shape the engine did not expect means the
          * config and the checkpoint disagree, and every kernel downstream would read
@@ -352,7 +359,8 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
     size_t w = 0;
     int narrowed_all = 1;
     int i8_seen = 0;
-    int qblk = 0;          /* K3_WQ8_0 or K3_WQ4_0 once a block-quantised matrix is seen */
+    int qblk = 0;          /* K3_WQ8_0 / K3_WQ4_0 / K3_WQ3_K once a block matrix is seen */
+    int q8_seen = 0, q4_seen = 0, q3k_seen = 0;
     int bf16_narrow = 0;   /* a matmul weight bound as bf16                              */
     for (int i = 0; i < p.n; i++) {
         Req *q = &p.r[i];
@@ -370,24 +378,34 @@ int k3_bind_layer_mem(const K3Cfg *c, int L, K3LayerBind *b,
         /* Block-quantised trunk (tools/quant_trunk.py). A matmul weight is pointed at
          * as is and tags the layer; a tensor read elementwise as fp32 is dequantised
          * into the widen buffer. One block format per layer: the tag is per struct. */
-        if (dt == K3_DT_Q8_0 || dt == K3_DT_Q4_0) {
-            const int wq = dt == K3_DT_Q8_0 ? K3_WQ8_0 : K3_WQ4_0;
-            const int64_t bsz = dt == K3_DT_Q8_0 ? 34 : 18;
-            if (q->take % K3_QK || nb != (q->take / K3_QK) * bsz
+        if (dt == K3_DT_Q8_0 || dt == K3_DT_Q4_0 || dt == K3_DT_Q3_K) {
+            const int wq = dt == K3_DT_Q8_0 ? K3_WQ8_0 : dt == K3_DT_Q4_0 ? K3_WQ4_0 : K3_WQ3_K;
+            const int64_t bw = dt == K3_DT_Q3_K ? 256 : K3_QK;
+            const int64_t bsz = dt == K3_DT_Q8_0 ? 34 : dt == K3_DT_Q4_0 ? 18 : 110;
+            const char *tn = dt == K3_DT_Q8_0 ? "Q8_0" : dt == K3_DT_Q4_0 ? "Q4_0" : "Q3_K";
+            if (q->take % bw || nb != (q->take / bw) * bsz
                 || (q->want >= 0 && q->take != q->want)) {
                 fprintf(stderr, "k3_bind_mem: %s: %lld bytes is not %lld elements of %s\n",
-                        q->name, (long long)nb, (long long)q->take,
-                        dt == K3_DT_Q8_0 ? "Q8_0" : "Q4_0");
+                        q->name, (long long)nb, (long long)q->take, tn);
                 return -1;
             }
             if (q->narrow) {
-                if (qblk && qblk != wq) {
-                    fprintf(stderr, "k3_bind_mem: layer %d mixes Q8_0 and Q4_0\n", L);
+                /* One tag per layer. Q3_K layers carry their few non-256-wide matrices
+                 * as Q8_0 (k3_wdt_eff in k3.h); Q4_0 mixes with nothing. */
+                if (dt == K3_DT_Q8_0) q8_seen = 1;
+                else if (dt == K3_DT_Q4_0) q4_seen = 1;
+                else q3k_seen = 1;
+                if (q4_seen && (q8_seen || q3k_seen)) {
+                    fprintf(stderr, "k3_bind_mem: layer %d mixes Q4_0 with Q8_0/Q3_K\n", L);
                     return -1;
                 }
-                qblk = wq;
+                qblk = q3k_seen ? K3_WQ3_K : q4_seen ? K3_WQ4_0 : K3_WQ8_0;
                 *q->dest = run + off;
                 continue;
+            }
+            if (dt == K3_DT_Q3_K) {
+                fprintf(stderr, "k3_bind_mem: %s: Q3_K is for matmul weights only\n", q->name);
+                return -1;
             }
             w = (w + 7u) & ~(size_t)7u;
             if (w + (size_t)q->take * 4 > widen_cap) {
@@ -585,9 +603,10 @@ static int model_matrix(const K3St *s, const char *name, int rows, int cols,
     }
     if (t->dtype == K3_DT_BF16) *wdt = K3_WBF16;
     else if (t->dtype == K3_DT_F32) *wdt = K3_WF32;
+    else if (t->dtype == K3_DT_Q8_0 && strstr(name, "lm_head")) *wdt = K3_WQ8_0;
     else {
-        fprintf(stderr, "k3_model_stream: %s must be BF16 or F32, got dtype %d\n",
-                name, (int)t->dtype);
+        fprintf(stderr, "k3_model_stream: %s must be BF16 or F32 (lm_head may be Q8_0), "
+                        "got dtype %d\n", name, (int)t->dtype);
         return -1;
     }
     *out = t;
@@ -632,8 +651,11 @@ void k3_model_stream_free(K3ModelStream *m)
 static int model_read_rows(K3ModelStream *m, const K3Tensor *t, int first, int n,
                            const void **rows, uint64_t *counter)
 {
-    const int esz = k3_st_elemsize(t->dtype);
-    const int64_t row_bytes = (int64_t)m->hidden * esz;
+    /* Q8_0 rows are whole 34-byte blocks; the kernel reads them with memcpy / unaligned
+     * loads, so byte alignment is enough. */
+    const int q8 = t->dtype == K3_DT_Q8_0;
+    const int esz = q8 ? 1 : k3_st_elemsize(t->dtype);
+    const int64_t row_bytes = q8 ? (int64_t)(m->hidden / 32) * 34 : (int64_t)m->hidden * esz;
     const int64_t nbytes = (int64_t)n * row_bytes;
     int64_t payload = 0;
     if (first < 0 || n <= 0 || first > m->vocab - n ||
@@ -677,8 +699,7 @@ int k3_model_stream_embed_row(K3ModelStream *m, float *dst, int64_t row)
 
 int k3_model_stream_project(K3ModelStream *m, float *logits, const float *x)
 {
-    const int esz = k3_st_elemsize(m->lm_head->dtype);
-    const int64_t row_bytes = (int64_t)m->hidden * esz;
+    const int64_t row_bytes = (int64_t)k3_row_bytes(m->lm_head_wdt, m->hidden);
     const int rows_per_chunk = (int)(K3_MODEL_STREAM_CHUNK / row_bytes);
     if (rows_per_chunk < 1) return -1;
 

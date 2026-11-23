@@ -107,6 +107,10 @@ static K3Dtype dtype_of(const char *s, size_t n)
     if (n == 4 && !memcmp(s, "BF16", 4)) return K3_DT_BF16;
     if (n == 3 && !memcmp(s, "F16", 3))  return K3_DT_F16;
     if (n == 3 && !memcmp(s, "F32", 3))  return K3_DT_F32;
+    /* Not a safetensors standard dtype: a Q8_0 matrix (ggml block layout, 34 bytes per
+     * 32 weights) written by tools/iq1s_experts.py --lm-head q8_0. Shape is LOGICAL
+     * [rows, cols]; the byte count is checked below. Only the streamed lm_head uses it. */
+    if (n == 4 && !memcmp(s, "Q8_0", 4)) return K3_DT_Q8_0;
     return K3_DT_UNKNOWN;
 }
 
@@ -451,6 +455,19 @@ static int scan_shard(K3St *s, Build *b, int shard, const char *path)
         /* numel * esz can still wrap even with saturating numel (a hostile
          * shape times 4 bytes). Check before multiplying. */
         const int64_t numel = k3_st_numel(&t);
+        if (t.dtype == K3_DT_Q8_0) {
+            const int64_t cols = t.ndim == 2 ? t.shape[1] : -1;
+            if (cols <= 0 || cols % 32 || numel > INT64_MAX / 34
+                || t.nbytes != numel / 32 * 34) {
+                fprintf(stderr, "k3_st: %s: %s is not a 2-D Q8_0 matrix of its shape\n",
+                        path, name);
+                goto bad;
+            }
+            if (o1 > maxend) maxend = o1;
+            if (push(b, s, name, nlen, &t) != 0) { fprintf(stderr, "k3_st: out of memory\n"); goto bad; }
+            ntensor++;
+            continue;
+        }
         const int64_t esz = k3_st_elemsize(t.dtype);
         if (esz <= 0 || numel > INT64_MAX / esz) {
             fprintf(stderr, "k3_st: %s: %s shape is impossibly large\n", path, name);

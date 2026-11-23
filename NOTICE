@@ -55,3 +55,10 @@ its authors.
 src/core/k3_iq1s_grid.h contains the IQ1_S codebook copied from ggml
 (https://github.com/ggml-org/llama.cpp, ggml/src/ggml-common.h), Copyright (c) 2023-2026
 The ggml authors, distributed under the MIT License (full text in that file).
+
+src/core/k3_lowbit_grids.h contains the IQ2_XXS codebook and the IQ2 sign table, and
+tools/k3q3k.c contains ggml's reference Q3_K quantiser (nearest_int, make_q3_quants,
+quantize_row_q3_K_ref, fp16 conversion), both copied from ggml
+(https://github.com/ggml-org/llama.cpp, ggml/src/ggml-common.h, ggml-quants.c, ggml-impl.h),
+Copyright (c) 2023-2026 The ggml authors, distributed under the MIT License (full text in
+those files).

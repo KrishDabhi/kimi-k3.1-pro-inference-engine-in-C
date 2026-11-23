@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
-"""iq1s_experts.py - routed experts at 1.56 bits/weight (IQ1_S) for bin/k3.
+"""iq1s_experts.py - routed experts at 2.06 bits/weight (IQ2_XXS) or 1.56 (IQ1_S) for bin/k3.
 
     python3 tools/iq1s_experts.py --gguf <first .gguf shard> --hf <HF checkpoint dir> \
-                                  --out <model dir>
+                                  --out <model dir> [--lm-head q8_0] [--keep-going]
 
-Reads the routed experts of a llama.cpp GGUF (blk.N.ffn_{gate,up,down}_exps, type IQ1_S,
-e.g. an "UD-IQ1_S" Kimi K3 / K3.1 file) and writes them as safetensors the engine streams:
+Reads the routed experts of a llama.cpp GGUF (blk.N.ffn_{gate,up,down}_exps of type
+IQ2_XXS (ggml 16) or IQ1_S (ggml 19), e.g. an imatrix "IQ2_XXS" Kimi K3.1 file) and writes
+them as safetensors the engine streams:
 
-    language_model.model.layers.N.block_sparse_moe.experts.E.w1.weight_iq1s   gate
-    language_model.model.layers.N.block_sparse_moe.experts.E.w2.weight_iq1s   down
-    language_model.model.layers.N.block_sparse_moe.experts.E.w3.weight_iq1s   up
+    language_model.model.layers.N.block_sparse_moe.experts.E.w1.weight_<fmt>   gate
+    language_model.model.layers.N.block_sparse_moe.experts.E.w2.weight_<fmt>   down
+    language_model.model.layers.N.block_sparse_moe.experts.E.w3.weight_<fmt>   up
 
-each U8 [rows][in/256*50], the three matrices of one expert written back to back so the
-engine fetches an expert with ONE read (in the GGUF they sit in three different tensors).
-Bytes are copied, never re-quantised.
+<fmt> = iq2xxs (U8 [rows][in/256*66]) or iq1s (U8 [rows][in/256*50]); the three matrices
+of one expert are written back to back so the engine fetches an expert with ONE read (in
+the GGUF they sit in three different tensors). Bytes are copied, never re-quantised. The
+format is taken from the GGUF, per layer; the engine picks it per expert by tensor name.
+
+--lm-head q8_0 writes language_model.lm_head.weight as Q8_0 (34 bytes per 32 weights,
+ggml quantize_row_q8_0_ref via quant_trunk.q8_0): 1.25 GB instead of 2.35 GB of bf16,
+which the 16 GB mode streams on EVERY token. The engine projects it with k3_matmul_q8_0.
+
+DISK: the expert files (702 GB for IQ2_XXS K3.1) and the source GGUF do not fit together
+on a 1 TB volume. Layers are converted in order and each layer file is complete when
+written, so the GGUF can be fetched and converted shard by shard: --keep-going skips
+layers whose GGUF tensors are not present yet and leaves existing layer files alone.
 
 It also copies config.json and the model-level tensors (embed_tokens, lm_head, final norm,
 output AttnRes) from the HF checkpoint, so <out> is a complete model dir for
@@ -25,6 +36,7 @@ LAYOUT FACTS (llama.cpp src/models/kimi-k31.cpp load_arch_tensors)
                                  contiguous [moe_inter rows][latent] slab e
     ffn_down_exps                ne = {moe_inter, latent, n_expert}  -> [latent][moe_inter]
     IQ1_S                        ggml type 19, 256 weights per 50-byte block
+    IQ2_XXS                      ggml type 16, 256 weights per 66-byte block
 """
 import argparse
 import glob
@@ -36,9 +48,12 @@ import sys
 
 import numpy as np
 
-GGML_IQ1_S = 19
-QK_K, IQ1S_BYTES = 256, 50
+GGML_IQ1_S, GGML_IQ2_XXS = 19, 16
+QK_K, IQ1S_BYTES, IQ2XXS_BYTES = 256, 50, 66
+# ggml type -> (tensor-name suffix, bytes per 256 weights)
+FORMATS = {GGML_IQ1_S: ("weight_iq1s", IQ1S_BYTES), GGML_IQ2_XXS: ("weight_iq2xxs", IQ2XXS_BYTES)}
 PRE = "language_model.model.layers.%d.block_sparse_moe.experts.%d.%s.weight_iq1s"
+PRE_FMT = "language_model.model.layers.%d.block_sparse_moe.experts.%d.%s.%s"
 MODEL_LEVEL = ("language_model.model.embed_tokens.weight", "language_model.lm_head.weight",
                "language_model.model.norm.weight",
                "language_model.model.output_attn_res_norm.weight",
@@ -155,8 +170,38 @@ def iq1s_dequant(raw, n):
     return out.reshape(-1)[:n].astype(np.float32)
 
 
+def _lowbit_tables():
+    """IQ2_XXS codebook and the IQ2 sign table, from the engine's copy (k3_lowbit_grids.h)."""
+    h = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "core",
+                     "k3_lowbit_grids.h")
+    t = open(h).read()
+    g = t[t.index("k3_iq2xxs_grid"):t.index("k3_ksigns_iq2xs")]
+    grid = [int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]{16}", g)]
+    k = t[t.index("k3_ksigns_iq2xs[128] = {"):]
+    signs = [int(v) for v in re.findall(r"\b\d+\b", k[k.index("{"):k.index("}")])]
+    assert len(grid) == 256 and len(signs) == 128
+    return (np.array(grid, dtype=np.uint64).view(np.uint8).reshape(256, 8).astype(np.float32),
+            np.array(signs, dtype=np.uint8))
+
+
+def iq2xxs_dequant(raw, n):
+    """bytes -> float32[n], ggml dequantize_row_iq2_xxs."""
+    grid, ks = _lowbit_tables()
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, IQ2XXS_BYTES)
+    d = b[:, :2].copy().view(np.float16).astype(np.float32)[:, 0]
+    q = b[:, 2:].reshape(-1, 8, 8)                                   # [nb, ib, 8 bytes]
+    a = q[:, :, 4:].copy().view(np.uint32)[:, :, 0].astype(np.int64)  # [nb, ib]
+    db = (d[:, None] * (np.float32(0.5) + (a >> 28).astype(np.float32)) * np.float32(0.25)).astype(np.float32)
+    g = grid[q[:, :, :4].astype(np.int64)]                           # [nb, ib, 4, 8]
+    sg = ks[(a[:, :, None] >> (7 * np.arange(4))) & 127]             # [nb, ib, 4]
+    neg = ((sg[..., None] >> np.arange(8)) & 1).astype(bool)          # [nb, ib, 4, 8]
+    w = (db[:, :, None, None] * g).astype(np.float32)
+    w = np.where(neg, -w, w)
+    return w.reshape(-1)[:n].astype(np.float32)
+
+
 # ----------------------------------------------------------------------------- convert
-def convert(gguf_first, hf_dir, out):
+def convert(gguf_first, hf_dir, out, lm_head=None, keep_going=False):
     kv, tens = gguf_all(gguf_first)
     cfg = json.load(open(os.path.join(hf_dir, "config.json")))
     os.makedirs(out, exist_ok=True)
@@ -168,18 +213,28 @@ def convert(gguf_first, hf_dir, out):
     if not layers:
         raise SystemExit("no blk.N.ffn_gate_exps.weight tensors in the GGUF")
     total = 0
+    done = 0
     for L in layers:
         mats = {}
+        lpath = os.path.join(out, "experts-layer%03d.safetensors" % L)
+        names = ["blk.%d.%s.weight" % (L, g) for g in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")]
+        if keep_going and (os.path.exists(lpath) or any(n not in tens for n in names)):
+            continue
+        ltyp = None
         for wid, gname in (("w1", "ffn_gate_exps"), ("w3", "ffn_up_exps"), ("w2", "ffn_down_exps")):
             p, off, typ, ne = tens["blk.%d.%s.weight" % (L, gname)]
-            if typ != GGML_IQ1_S:
-                raise SystemExit("blk.%d.%s is ggml type %d, not IQ1_S (19); this tool copies "
-                                 "IQ1_S bytes and never re-quantises" % (L, gname, typ))
+            if typ not in FORMATS:
+                raise SystemExit("blk.%d.%s is ggml type %d; this tool copies IQ2_XXS (16) or "
+                                 "IQ1_S (19) bytes and never re-quantises" % (L, gname, typ))
+            if ltyp is not None and typ != ltyp:
+                raise SystemExit("blk.%d: gate/up/down have different ggml types" % L)
+            ltyp = typ
             cols, rows, nexp = ne
             if cols % QK_K:
                 raise SystemExit("blk.%d.%s row width %d is not a multiple of 256" % (L, gname, cols))
-            rowb = cols // QK_K * IQ1S_BYTES
+            rowb = cols // QK_K * FORMATS[typ][1]
             mats[wid] = (p, off, rows, cols, nexp, rowb)
+        suffix = FORMATS[ltyp][0]
         nexp = mats["w1"][4]
         items = []
         with open(mats["w1"][0], "rb") as f1, open(mats["w2"][0], "rb") as f2, \
@@ -190,11 +245,16 @@ def convert(gguf_first, hf_dir, out):
                     p, off, rows, cols, _, rowb = mats[wid]
                     fh[wid].seek(off + e * rows * rowb)
                     data = fh[wid].read(rows * rowb)
-                    items.append((PRE % (L, e, wid), "U8", (rows, rowb), data))
+                    if len(data) != rows * rowb:
+                        raise SystemExit("blk.%d: short read (truncated GGUF?)" % L)
+                    items.append((PRE_FMT % (L, e, wid, suffix), "U8", (rows, rowb), data))
                     total += len(data)
-        write_safetensors(os.path.join(out, "experts-layer%03d.safetensors" % L), items)
-        print("  layer %d: %d experts, %.2f GB" % (L, nexp, sum(len(i[3]) for i in items) / 1e9),
-              flush=True)
+        tmp = lpath + ".part"
+        write_safetensors(tmp, items)
+        os.replace(tmp, lpath)                    # a layer file is complete or absent
+        done += 1
+        print("  layer %d: %d experts %s, %.2f GB" % (L, nexp, suffix[7:],
+              sum(len(i[3]) for i in items) / 1e9), flush=True)
 
     # model-level tensors from the HF checkpoint
     found = []
@@ -204,19 +264,35 @@ def convert(gguf_first, hf_dir, out):
                 continue
             t = read_safetensors_tensor(st, name)
             if t:
+                if lm_head == "q8_0" and name == "language_model.lm_head.weight":
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    import quant_trunk as QT
+                    if t[0] != "BF16" or len(t[1]) != 2 or t[1][1] % 32:
+                        raise SystemExit("lm_head is %s %s; expected 2-D BF16, width %% 32" % (t[0], t[1]))
+                    rows, cols = t[1]
+                    u16 = np.frombuffer(t[2], dtype=np.uint16).reshape(rows, cols)
+                    q = b"".join(QT.q8_0(QT.bf16_to_f32(u16[r0:r0 + 4096])).tobytes()
+                                 for r0 in range(0, rows, 4096))
+                    t = ("Q8_0", t[1], q)
                 found.append((name, t[0], t[1], t[2]))
     write_safetensors(os.path.join(out, "model-level.safetensors"), found)
-    print("wrote %s: %d layers of IQ1_S experts (%.2f GB), %d model-level tensors"
-          % (out, len(layers), total / 1e9, len(found)))
+    print("wrote %s: %d new layer files of experts (%.2f GB), %d model-level tensors%s"
+          % (out, done, total / 1e9, len(found), ", lm_head Q8_0" if lm_head else ""))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gguf", required=True, help="first shard of a GGUF with IQ1_S experts")
+    ap.add_argument("--gguf", required=True,
+                    help="first shard of a GGUF with IQ2_XXS (or IQ1_S) experts")
     ap.add_argument("--hf", required=True, help="HF checkpoint dir: config.json + model-level tensors")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--lm-head", choices=("bf16", "q8_0"), default="bf16",
+                    help="q8_0: store lm_head as Q8_0 (1.25 GB instead of 2.35 GB per token)")
+    ap.add_argument("--keep-going", action="store_true",
+                    help="skip layers missing from the GGUF or already converted "
+                         "(convert shard by shard when disk is short)")
     a = ap.parse_args()
-    convert(a.gguf, a.hf, a.out)
+    convert(a.gguf, a.hf, a.out, None if a.lm_head == "bf16" else a.lm_head, a.keep_going)
     return 0
 
 

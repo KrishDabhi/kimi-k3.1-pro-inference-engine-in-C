@@ -43,7 +43,7 @@ typedef struct {
     int64_t nbytes;           /* total bytes, 17,547,264 for real K3   */
     int     contiguous;       /* 1 when one pread suffices             */
     K3QMat  m[3];             /* w1, w2, w3                            */
-    int     fmt;              /* K3_EXP_MXFP4 or K3_EXP_IQ1S (k3.h)    */
+    int     fmt;              /* K3_EXP_MXFP4 / _IQ1S / _IQ2XXS (k3.h) */
 } K3ExpertRef;
 
 /* Resolve the six tensors of one expert and validate their geometry. Returns 0 on

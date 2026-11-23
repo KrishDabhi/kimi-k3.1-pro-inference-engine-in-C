@@ -278,7 +278,7 @@ $(BIN)/bench_kernels: benchmarks/bench_kernels.c $(BUILD)/src/core/k3_ops.o | $(
 
 # Conservative header dependencies also cover the directly compiled test/CLI
 # sources; a header edit must not leave a successful but stale executable.
-BUILD_HEADERS := $(wildcard include/k3/*.h third_party/*.h src/*/*.h)
+BUILD_HEADERS := $(wildcard include/k3/*.h third_party/*.h src/*/*.h src/*/*.inc)
 $(ENGINE_OBJ) $(CLI_BIN) $(TEST_BINS) $(WEIGHT_BINS) $(BIN)/bench_kernels: $(BUILD_CONFIG) $(BUILD_HEADERS)
 
 # A flag change may occur within the filesystem timestamp resolution. Force the
@@ -492,7 +492,7 @@ test: $(CLI_BIN) $(TEST_BINS)
 	@echo "== real dimensions ==";   ./$(BIN)/scale_test
 	@echo "== trunk streaming ==";   ./$(BIN)/test_trunk
 	@echo "== full-model oracle =="; ./$(BIN)/k3_model $(FIXTURES)
-	@echo "== Q8_0 / Q4_0 trunk kernels, native and scalar must agree to the bit =="; \
+	@echo "== Q8_0 / Q4_0 / Q3_K trunk + IQ1_S / IQ2_XXS expert kernels, native and scalar must agree to the bit =="; \
 	  $(CC) $(CFLAGS) $(INCLUDES) tests/unit/test_qblock.c src/core/k3_ops.c -lm $(LDFLAGS) -o $(BIN)/test_qblock && \
 	  $(CC) $(filter-out -march=native,$(CFLAGS)) -mno-avx2 -mno-avx -mno-fma $(INCLUDES) tests/unit/test_qblock.c src/core/k3_ops.c -lm $(LDFLAGS) -o $(BIN)/test_qblock_scalar && \
 	  ./$(BIN)/test_qblock && a=$$(./$(BIN)/test_qblock | grep digest) && b=$$(./$(BIN)/test_qblock_scalar | grep digest) && \
@@ -501,9 +501,17 @@ test: $(CLI_BIN) $(TEST_BINS)
 	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
 	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_quant_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
 	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
+	@echo "== Q3_K trunk (3.44 bits, Q8_0 for non-256-wide rows) end to end =="; \
+	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
+	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_q3k_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
+	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
 	@echo "== IQ1_S experts (GGUF -> iq1s_experts.py) + Q8_0 trunk end to end =="; \
 	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
 	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_iq1s_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
+	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
+	@echo "== 16 GB layout: IQ2_XXS experts + Q3_K trunk + Q8_0 lm_head + --experts cap =="; \
+	  if command -v $(PYTHON) >/dev/null 2>&1 && $(PYTHON) -c "import torch" 2>/dev/null; then \
+	      qd=$$(mktemp -d) && $(PYTHON) tests/unit/test_16gb_e2e.py ./$(CLI_BIN) $$qd; rc=$$?; rm -rf $$qd; test $$rc -eq 0; \
 	  else echo "  NOT RUN: needs $(PYTHON) with torch"; fi
 	@echo "== full-model oracle, Kimi K3.1 (DSA) =="; ./$(BIN)/k3_model $(FIXTURES)/k31
 	@echo "== DSA negative control: dense attention must FAIL the K3.1 oracle =="; \

@@ -286,6 +286,10 @@ static void usage(FILE *f)
 "                        add. OMP_NUM_THREADS, if set, still wins\n"
 "  --ultra-low-memory    stream embedding rows and lm_head chunks, and reuse one\n"
 "                        recurrent-state slot during full recompute; needs --trunk\n"
+"  --experts N           run only the N highest-weight of the top-k routed experts per\n"
+"                        layer (K3.1: top-16). Cuts routed-expert reads by N/16, CHANGES\n"
+"                        THE OUTPUT. Default: all (the model as trained). See\n"
+"                        docs/K31_16GB.md for the measured quality cost before using it\n"
 "\n"
 "generation:\n"
 "  --gen N               tokens to generate (default 8)\n"
@@ -925,6 +929,7 @@ int main(int argc, char **argv)
     double cache_gb = 64.0, trunk_gb = 16.0;
     int budget_auto = 0;
     int fit16 = 0;          /* --preset 16gb: computed below, after parsing */
+    int expert_cap = 0;     /* --experts N: 0 = all top-k                    */
     int spec_n = 0;
     int tf_check = 0;
     const char *draft_dir = NULL;
@@ -1093,6 +1098,15 @@ int main(int argc, char **argv)
             cache_gb = p->cache_gb;
             preset_name = p->name;
             ultra = p->ultra;
+        }
+        else if (!strcmp(argv[i], "--experts") && i + 1 < argc) {
+            char *end = NULL;
+            const long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 1 || v > 1024) {
+                fprintf(stderr, "--experts needs an integer from 1 to the model's top-k\n");
+                return 2;
+            }
+            expert_cap = (int)v;
         }
         else if (!strcmp(argv[i], "--list-presets")) { k3_preset_list(stdout); return 0; }
         else if (!strcmp(argv[i], "--version")) {
@@ -1306,6 +1320,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "--layers %d is out of range: want 1..%d\n",
                 want_layers, c.n_layers);
         return 2;
+    }
+    if (expert_cap > 0) {
+        if (expert_cap > c.topk) {
+            fprintf(stderr, "--experts %d is more than the model's top-%d\n", expert_cap, c.topk);
+            return 2;
+        }
+        k3_set_expert_cap(expert_cap);
+        if (expert_cap < c.topk)
+            printf("EXPERT CAP: running %d of the top-%d routed experts per layer "
+                   "(%.0f%% of routed-expert reads). Output differs from the model as "
+                   "trained.\n\n", expert_cap, c.topk, 100.0 * expert_cap / c.topk);
     }
     if (want_layers > 0 && want_layers < c.n_layers) {
         printf("NOTE: binding only the first %d of %d layers. Output is NOT the full "
@@ -1673,6 +1698,39 @@ int main(int argc, char **argv)
     w.ultra = ultra;
     if (k3_bind_model_parts(&st, &c, !ultra, !ultra, &w.mb) != 0) return 1;
     if (ultra && k3_model_stream_init(&w.ms, &st, &c) != 0) return 1;
+
+    /* What every decode token must read from SSD in this configuration, from the actual
+     * files: streamed trunk layers, the streamed lm_head, and top-k (or --experts) routed
+     * experts per MoE layer at their on-disk size. This is the number that sets the
+     * speed when storage is the bottleneck: seconds/token >= GB/token / (GB/s). */
+    if (trunk_dir && ultra) {
+        int64_t tstream = 0;
+        for (int L = 0; L < NL; L++)
+            if (trunk.pin_of[L] < 0) tstream += trunk.lay[L].nbytes;
+        int64_t lm = 0;
+        if (w.ms.lm_head)
+            lm = (int64_t)k3_row_bytes(w.ms.lm_head_wdt, c.hidden) * c.vocab;
+        int64_t ex = 0; const char *exf = "?";
+        for (int L = 0; L < NL && !ex; L++) {
+            if (k3_is_dense(&c, L)) continue;
+            K3ExpertRef r;
+            if (k3_expert_ref(&st, L, 0, &r) == 0) {
+                ex = r.nbytes;
+                exf = r.fmt == K3_EXP_IQ2XXS ? "IQ2_XXS" : r.fmt == K3_EXP_IQ1S ? "IQ1_S" : "MXFP4";
+            }
+        }
+        int nmoe = 0;
+        for (int L = 0; L < NL; L++) nmoe += !k3_is_dense(&c, L);
+        const int krun = expert_cap > 0 && expert_cap < c.topk ? expert_cap : c.topk;
+        const double gb = (tstream + lm + (double)ex * krun * nmoe) / 1e9;
+        printf("per token from SSD: %.2f GB = trunk %.2f GB streamed (%d of %d layers pinned) "
+               "+ lm_head %.2f GB (%s) + experts %.2f GB (%d x %d MoE layers x %.2f MB %s)\n"
+               "  floor at 3.2 GB/s (one PCIe 3.0 NVMe): %.1f s/token; at 6.4 GB/s (two in "
+               "RAID0 on CPU lanes): %.1f s/token\n\n",
+               gb, tstream / 1e9, trunk.npin, NL, lm / 1e9,
+               w.ms.lm_head_wdt == K3_WQ8_0 ? "Q8_0" : "BF16",
+               (double)ex * krun * nmoe / 1e9, krun, nmoe, ex / 1e6, exf, gb / 3.2, gb / 6.4);
+    }
     human((double)w.mb.nbytes, b1, sizeof b1);
     if (ultra)
         printf("final norms: %s resident; embedding and lm_head streamed in %.1f s\n\n",

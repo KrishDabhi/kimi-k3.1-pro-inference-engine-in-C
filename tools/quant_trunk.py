@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""quant_trunk.py - block-quantise a packed bf16 trunk to Q8_0 or Q4_0 for 16 GB machines.
+"""quant_trunk.py - block-quantise a packed bf16 trunk to Q8_0, Q4_0 or Q3_K for 16 GB machines.
 
-    python3 tools/quant_trunk.py <bf16_trunk_dir> <out_dir> --type q8_0|q4_0
+    python3 tools/quant_trunk.py <bf16_trunk_dir> <out_dir> --type q8_0|q4_0|q3_k
 
 WHY
     On a 16 GB machine almost the whole trunk is streamed from SSD on every token, so
     its bytes per weight ARE the decode speed. K3.1 Pro's trunk (all non-routed-expert
-    weights) is 111 GB as bf16 per token read; Q8_0 is 59 GB, Q4_0 is 31 GB.
+    weights) is 111 GB as bf16 per token read; Q8_0 is 59 GB, Q4_0 is 31 GB, Q3_K is 23 GB.
 
 WHAT IS QUANTISED
     Only the matrices the engine reads through k3_mmw (k3_bind.c reqn): attention
@@ -21,6 +21,12 @@ FORMAT
       Q8_0  per 32: fp16 d = amax/127, int8 q = roundf(x/d)                 34 B
       Q4_0  per 32: fp16 d = max/-8 (max = signed value of largest |x|),
             nibble = min(15, (int8)(x/d + 8.5)); qs[j] = n[j] | n[j+16] << 4  18 B
+      Q3_K  per 256: hmask[32] qs[64] scales[12] fp16 d                      110 B
+            (3.4375 bits/weight) quantize_row_q3_K_ref, run as C: tools/k3q3k.c is
+            built into tools/libk3q3k.so on first use and called through ctypes.
+            Q3_K needs 256-wide rows. With --type q3_k a matmul weight whose row width
+            is not a multiple of 256 is written as Q8_0 instead (K3.1: only the KDA
+            f_b_proj, 128 wide). The engine applies the same width rule (k3_wdt_eff).
     The manifest keeps the run layout of pack_trunk.py, so k3_trunk.c reads it
     unchanged; k3_bind.c tags each layer K3_WQ8_0 / K3_WQ4_0 from the dtype string.
 
@@ -94,16 +100,55 @@ def q4_0(x):
     return out.reshape(-1)
 
 
+_Q3K = None
+
+
+def _q3k_lib():
+    """Load (building on first use) the ggml reference Q3_K quantiser."""
+    global _Q3K
+    if _Q3K is not None:
+        return _Q3K
+    import ctypes
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    so, c = os.path.join(here, "libk3q3k.so"), os.path.join(here, "k3q3k.c")
+    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(c):
+        cc = os.environ.get("CC", "cc")
+        subprocess.check_call([cc, "-O2", "-ffp-contract=off", "-fPIC", "-shared",
+                               "-o", so, c, "-lm"])
+    lib = ctypes.CDLL(so)
+    lib.k3_quantize_q3k.restype = ctypes.c_int64
+    lib.k3_quantize_q3k.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                                    ctypes.c_int64]
+    _Q3K = lib
+    return lib
+
+
+def q3_k(x):
+    """[rows, cols] f32 -> [rows * cols/256 * 110] uint8, ggml quantize_row_q3_K_ref."""
+    r, c = x.shape
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    out = np.empty(r * (c // 256) * 110, dtype=np.uint8)
+    n = _q3k_lib().k3_quantize_q3k(x.ctypes.data, out.ctypes.data, r, c)
+    if n != out.size:
+        raise SystemExit("k3_quantize_q3k failed (row width %d)" % c)
+    return out
+
+
+BLOCK = {"Q8_0": (32, 34), "Q4_0": (32, 18), "Q3_K": (256, 110)}
+ENC = {"Q8_0": q8_0, "Q4_0": q4_0, "Q3_K": q3_k}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
     ap.add_argument("out")
-    ap.add_argument("--type", required=True, choices=("q8_0", "q4_0"))
+    ap.add_argument("--type", required=True, choices=("q8_0", "q4_0", "q3_k"))
     a = ap.parse_args()
     if os.path.realpath(a.src) == os.path.realpath(a.out):
         print("output must not alias the source directory", file=sys.stderr)
         return 2
-    enc, tag = (q8_0, "Q8_0") if a.type == "q8_0" else (q4_0, "Q4_0")
+    tag = a.type.upper()
     os.makedirs(a.out, exist_ok=True)
     man = json.load(open(os.path.join(a.src, "trunk.json")))
     binp = open(os.path.join(a.src, "trunk.bin"), "rb")
@@ -130,11 +175,14 @@ def main():
                 if shape[1] % 32:
                     raise SystemExit(f"{name}: row width {shape[1]} is not a multiple of 32; "
                                      "the layer cannot be block-quantised")
+                # Q3_K needs 256-wide rows; narrower ones go Q8_0 (same rule as k3_wdt_eff)
+                ttag = "Q8_0" if (tag == "Q3_K" and shape[1] % 256) else tag
                 f = bf16_to_f32(np.frombuffer(raw, dtype=np.uint16)).reshape(shape)
                 for r0 in range(0, shape[0], ROWS_PER_CHUNK):
-                    outp.write(enc(f[r0:r0 + ROWS_PER_CHUNK]).tobytes())
-                enb = shape[0] * (shape[1] // 32) * (34 if tag == "Q8_0" else 18)
-                new_tensors[name] = {"off": pos, "nbytes": enb, "dtype": tag, "shape": shape}
+                    outp.write(ENC[ttag](f[r0:r0 + ROWS_PER_CHUNK]).tobytes())
+                bw, bb = BLOCK[ttag]
+                enb = shape[0] * (shape[1] // bw) * bb
+                new_tensors[name] = {"off": pos, "nbytes": enb, "dtype": ttag, "shape": shape}
                 pos += enb
                 nq += 1
                 nbytes_in += nb

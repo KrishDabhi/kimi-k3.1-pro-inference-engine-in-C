@@ -338,7 +338,10 @@ void k3_matmul(float *y, const float *x, const float *W, int in, int out)
 /* Decode row r of a tagged matrix with `in` columns into dst[in] floats. */
 static void k3_wrow(float *dst, const void *W, int wdt, int in, int r)
 {
-    if (wdt == K3_WQ8_0 || wdt == K3_WQ4_0) {
+    wdt = k3_wdt_eff(wdt, in);
+    if (wdt == K3_WQ3_K) {
+        k3_dequant_q3k(dst, (const unsigned char *)W + (size_t)r * k3_row_bytes(wdt, in), in);
+    } else if (wdt == K3_WQ8_0 || wdt == K3_WQ4_0) {
         k3_dequant_blocks(dst, (const unsigned char *)W + (size_t)r * k3_row_bytes(wdt, in),
                           wdt, in);
     } else if (wdt == K3_WBF16) {
@@ -595,9 +598,13 @@ void k3_mla(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
 }
 
 /* ---------------------------------------------------------------- router ---- */
-void k3_router(int *idx, float *w, const float *x, const float *W,
-               const float *bias, int hidden, int n_experts, int topk,
-               int renorm, float routed_scale)
+static int k3_cap_n = 0;
+void k3_set_expert_cap(int n) { k3_cap_n = n; }
+int  k3_expert_cap(void) { return k3_cap_n; }
+
+int k3_router(int *idx, float *w, const float *x, const float *W,
+              const float *bias, int hidden, int n_experts, int topk,
+              int renorm, float routed_scale)
 {
     /* Returning early here would leave idx[] and w[] untouched, and k3_moe forms
      * `w->w1 + idx[j]*I*L` from them one line later -- an arbitrary pointer built from
@@ -654,6 +661,25 @@ void k3_router(int *idx, float *w, const float *x, const float *W,
     for (int j = 0; j < topk; j++) w[j] *= routed_scale;
 
     free(score); free(choice);
+
+    /* Expert cap: keep the n largest weights (ties: earlier slot), in their original
+     * slot order so the accumulation order of the kept experts is unchanged. The weights
+     * are monotone in the unbiased score, so this keeps the n most relevant experts. */
+    const int n = k3_cap_n;
+    if (n <= 0 || n >= topk) return topk;
+    unsigned char keep[1024];
+    if (topk > (int)sizeof keep) return topk;
+    for (int j = 0; j < topk; j++) {
+        int better = 0;
+        for (int i = 0; i < topk; i++)
+            if (w[i] > w[j] || (w[i] == w[j] && i < j)) better++;
+        keep[j] = better < n;
+    }
+    int m = 0;
+    for (int j = 0; j < topk; j++)
+        if (keep[j]) { idx[m] = idx[j]; w[m] = w[j]; m++; }
+    for (int j = m; j < topk; j++) { idx[j] = -1; w[j] = 0.0f; }
+    return m;
 }
 
 /* --------------------------------------------------------------- AttnRes ---- */
@@ -799,17 +825,16 @@ void k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,
         float *ot = out + (size_t)t * E;
 
         /* 1. route on the FULL width, before the down-projection */
-        k3_router(idx, wt, xt, w->gate, w->bias, E, c->n_experts, c->topk,
-                  c->moe_renorm, c->routed_scale);
-
-        int nk = c->topk;
+        int nk = k3_router(idx, wt, xt, w->gate, w->bias, E, c->n_experts, c->topk,
+                           c->moe_renorm, c->routed_scale);
         /* Draft cache-only routing: keep only the top-k experts already resident, and
          * renormalise their weights so the mixture still sums as intended. This makes a
          * draft token read ZERO new expert bytes. It is an approximation, which is exactly
          * what a draft is; the exact model verifies every proposed token. */
         if (w->cache_only && w->src && w->src->resident) {
             int m = 0; float wsum = 0.0f;
-            for (int j = 0; j < c->topk; j++) {
+            const int nsel = nk;
+            for (int j = 0; j < nsel; j++) {
                 if (w->src->resident(w->src, w->layer, idx[j], NULL)) {
                     idx[m] = idx[j]; wt[m] = wt[j]; wsum += wt[j]; m++;
                 }
@@ -1042,7 +1067,9 @@ static void moe_prefill_chunk(float *out, const float *x, const K3MoeW *w,
         /* Reuse this token's now-dead down-projection slot as the aggregate. */
         float *acc = zz + (size_t)t * Ll;
         for (int i = 0; i < Ll; i++) acc[i] = 0.0f;
+        const int *itt = ridx + (size_t)t * K;
         for (int j = 0; j < K; j++) {
+            if (itt[j] < 0) continue;            /* slot dropped by the expert cap */
             const float wj = wtt[j];
             const float *cb = contrib + ((size_t)t * K + j) * Ll;
             for (int i = 0; i < Ll; i++) acc[i] += wj * cb[i];
@@ -2631,3 +2658,5 @@ void k3_mxfp4_dequant(float *out, const unsigned char *packed,
         }
     }
 }
+
+#include "k3_lowbit.inc"

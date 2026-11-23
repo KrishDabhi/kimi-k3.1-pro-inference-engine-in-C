@@ -1,4 +1,4 @@
-/* test_qblock.c - the Q8_0 / Q4_0 trunk kernels.
+/* test_qblock.c - the Q8_0 / Q4_0 / Q3_K trunk kernels and the IQ1_S / IQ2_XXS experts.
  *
  * 1. Each kernel agrees with a reference built from first principles: dequantise every
  *    weight block (k3_dequant_blocks), quantise the activation exactly as the kernel's
@@ -94,6 +94,63 @@ static int run_iq1s(int in, int out, uint64_t *digest)
     return ok;
 }
 
+/* Q3_K (trunk) and IQ2_XXS (experts): random block bytes with sane fp16 scales, checked
+ * against dequantise-then-int8-activation in double. bpb = bytes per 256, doff = offset
+ * of the fp16 d inside the block. */
+static int run_256(const char *name, int in, int out, int bpb, int doff,
+                   void (*mm)(float *, const float *, const void *, int, int),
+                   void (*dq)(float *, const void *, int64_t), uint64_t *digest)
+{
+    const size_t rowb = (size_t)(in / 256) * bpb;
+    unsigned char *W = (unsigned char *)malloc(rowb * out);
+    for (size_t i = 0; i < rowb * out; i++) W[i] = (unsigned char)rnd();
+    for (int o = 0; o < out; o++)
+        for (int sb = 0; sb < in / 256; sb++) {
+            const uint16_t h = f2h((float)((rnd() % 1000) + 1) * 3e-5f * ((rnd() & 1) ? 1 : -1));
+            memcpy(W + o * rowb + (size_t)sb * bpb + doff, &h, 2);
+        }
+    float *x = (float *)malloc((size_t)in * sizeof(float));
+    for (int i = 0; i < in; i++) x[i] = ((float)(rnd() % 20001) - 10000.0f) * 1e-4f;
+    float *y = (float *)malloc((size_t)out * sizeof(float));
+    float *w = (float *)malloc((size_t)in * sizeof(float));
+    mm(y, x, W, in, out);
+    double worst = 0.0;
+    for (int o = 0; o < out; o++) {
+        dq(w, W + o * rowb, in);
+        double acc = 0.0;
+        for (int b = 0; b < in / 32; b++) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) if (fabsf(x[b * 32 + i]) > amax) amax = fabsf(x[b * 32 + i]);
+            const float dx = amax / 127.0f, id = dx > 0 ? 1.0f / dx : 0.0f;
+            double s = 0.0;
+            for (int i = 0; i < 32; i++) s += (double)w[b * 32 + i] * (double)lrintf(x[b * 32 + i] * id);
+            acc += s * (double)dx;
+        }
+        const double e = fabs((double)y[o] - acc) / (fabs(acc) + 1e-6);
+        if (e > worst) worst = e;
+        uint32_t bits; memcpy(&bits, &y[o], 4);
+        *digest = (*digest ^ bits) * 1099511628211ull;
+    }
+    const int ok = worst < 1e-5;
+    printf("  %-7s %5d x %-5d  max rel err vs dequantised reference %.2e  %s\n",
+           name, out, in, worst, ok ? "PASS" : "FAIL");
+    free(W); free(x); free(y); free(w);
+    return ok;
+}
+
+/* decode of blocks quantised by ggml must equal ggml's own dequantisation, bit for bit */
+static int fixture_check(const char *path, const char *name, int nbytes,
+                         void (*dq)(float *, const void *, int64_t))
+{
+    FILE *f = fopen(path, "rb");
+    unsigned char blk[512]; float want[1024], got[1024];
+    int ok = f && fread(blk, 1, (size_t)nbytes, f) == (size_t)nbytes && fread(want, 4, 1024, f) == 1024;
+    if (f) fclose(f);
+    if (ok) { dq(got, blk, 1024); ok = memcmp(got, want, sizeof got) == 0; }
+    printf("  %s decode == ggml dequantize_row (%s): %s\n", name, path, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static int run(int wdt, const char *name, int in, int out, uint64_t *digest)
 {
     const int bsz = wdt == K3_WQ8_0 ? 34 : 18;
@@ -164,6 +221,38 @@ int main(int argc, char **argv)
     }
     ok &= run_iq1s(3584, 96, &digest);    /* expert gate/up: latent in      */
     ok &= run_iq1s(3072, 96, &digest);    /* expert down: moe_inter in      */
+
+    /* Q3_K trunk and IQ2_XXS experts; fixtures sit next to the IQ1_S one */
+    char p3[1024], p2[1024];
+    const char *slash = strrchr(fixture, '/');
+    const int dl = slash ? (int)(slash - fixture) : 0;
+    snprintf(p3, sizeof p3, "%.*s%sq3k_ggml.bin", dl, fixture, slash ? "/" : "");
+    snprintf(p2, sizeof p2, "%.*s%siq2xxs_ggml.bin", dl, fixture, slash ? "/" : "");
+    ok &= fixture_check(p3, "Q3_K", 440, k3_dequant_q3k);
+    ok &= fixture_check(p2, "IQ2_XXS", 264, k3_dequant_iq2xxs);
+    ok &= run_256("Q3_K", 7168, 96, 110, 108, k3_matmul_q3k, k3_dequant_q3k, &digest);
+    ok &= run_256("Q3_K", 33792, 8, 110, 108, k3_matmul_q3k, k3_dequant_q3k, &digest);
+    ok &= run_256("Q3_K", 512, 64, 110, 108, k3_matmul_q3k, k3_dequant_q3k, &digest);
+    ok &= run_256("IQ2_XXS", 3584, 96, 66, 0, k3_matmul_iq2xxs, k3_dequant_iq2xxs, &digest);
+    ok &= run_256("IQ2_XXS", 3072, 96, 66, 0, k3_matmul_iq2xxs, k3_dequant_iq2xxs, &digest);
+
+    /* Q3_K tag on a non-256-wide matrix decodes as Q8_0 (k3_wdt_eff), through k3_mmw */
+    {
+        const int in = 128, out = 16;
+        unsigned char Wq[16 * 4 * 34];
+        for (size_t i = 0; i < sizeof Wq; i++) Wq[i] = (unsigned char)rnd();
+        for (int o = 0; o < out; o++) for (int b = 0; b < 4; b++) {
+            const uint16_t h = f2h(1e-3f); memcpy(Wq + (o * 4 + b) * 34, &h, 2); }
+        float xx[128], ya[16], yb[16];
+        for (int i = 0; i < in; i++) xx[i] = ((float)(rnd() % 2001) - 1000.0f) * 1e-3f;
+        k3_mmw(ya, xx, Wq, K3_WQ3_K, in, out);
+        k3_matmul_q8_0(yb, xx, Wq, in, out);
+        const int fb = memcmp(ya, yb, sizeof ya) == 0 && k3_row_bytes(K3_WQ3_K, 128) == 136 &&
+                       k3_row_bytes(K3_WQ3_K, 7168) == 28 * 110;
+        printf("  Q3_K-tagged 128-wide matrix runs as Q8_0, row strides 136 / 3080: %s\n",
+               fb ? "PASS" : "FAIL");
+        ok &= fb;
+    }
     printf("  output digest %016llx\n", (unsigned long long)digest);
     printf("%s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;

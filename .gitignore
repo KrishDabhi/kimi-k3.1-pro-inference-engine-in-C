@@ -60,3 +60,4 @@ venv/
 # confusing one to debug.
 !tests/fixtures/
 !tests/fixtures/**
+tools/libk3q3k.so
