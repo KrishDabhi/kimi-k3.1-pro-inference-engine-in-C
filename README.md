@@ -15,7 +15,7 @@ The whole path in seven commands, run from the repository directory. Sections 2â
 
 ```bash
 # 1. build and test (Linux, gcc or clang)
-git clone https://github.com/krish-dabhi45/kimi-k3.1-pro-in-C.git && cd kimi-k3.1-pro-in-C
+git clone https://github.com/krish-dabhi45/kimi-k3.1-pro-inference-engine-in-C.git && cd kimi-k3.1-pro-inference-engine-in-C
 make i7-10700k && make test
 
 # 2. trunk + config + tokenizer from the official repo: ~114 GB transferred, not 1.56 TB
