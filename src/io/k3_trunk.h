@@ -6,8 +6,8 @@
  *   wrong one: Kimi K3's technical report section 4.1.4 says the experts are MXFP4 with
  *   quantisation-aware training "while all non-expert components (attention projections,
  *   latent MoE projections, shared experts, and MoE routers) remain in higher
- *   precision". That list IS this trunk. Measured on 31 real attention tensors
- *   (docs/data/trunk-quantisation.txt), post-hoc int4 costs 17.4% mean relative WEIGHT
+ *   precision". That list IS this trunk. Measured on 31 real Kimi K3 attention tensors
+ *   by the upstream project, post-hoc int4 costs 17.4% mean relative WEIGHT
  *   reconstruction error against 0.96% for int8 -- an ~18x gap, consistent across every
  *   tensor sampled. That is weight error, not output quality, but it is enough to rule
  *   out 4-bit on a trunk that was never trained for it.

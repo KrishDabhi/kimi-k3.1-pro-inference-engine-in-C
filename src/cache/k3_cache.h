@@ -6,8 +6,8 @@
  *   weights per token if nothing is cached. At the ~1.2 GB/s a commodity NVMe device
  *   sustains on cold random reads of this size, that alone is about 21 s/token. The
  *   cache exists to reduce it, and its hit rate is the single number that decides
- *   whether the whole approach works. Measured hit rates by budget, with the hardware
- *   named, are in docs/PERFORMANCE.md.
+ *   whether the whole approach works. Measured on Kimi K3 by the upstream project: 0.0%
+ *   true hits at every budget up to 64 GB (flat routing), see docs/GUIDE.md.
  *
  * WHY THE CACHE HOLDS MXFP4 AND NOT FLOATS
  *   Dequantised, one expert is 132 MB rather than 17.55 MB. Caching floats would cut

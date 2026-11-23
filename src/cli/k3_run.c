@@ -7,7 +7,7 @@
  *
  * MEMORY. The banner this program prints before allocating is a PLAN, not a measurement.
  *   It reports requested budgets rather than actual reservations, and in practice it
- *   OVERSTATES: across the 12-rung ladder in docs/data/ the planned total exceeded
+ *   OVERSTATES: across a 12-rung memory ladder measured on Kimi K3 the planned total exceeded
  *   measured peak RSS by 0.13-1.84 GB, because both budgets round down to whole slots and
  *   that rounding outweighs the safetensors index it omits. Quote the "PEAK RSS" line
  *   instead, which comes from
@@ -17,10 +17,10 @@
  *   resident at any budget.
  *
  * THIS ENGINE IS I/O BOUND at small budgets and roughly balanced at large ones. The
- *   measured I/O share runs 40.9%-60.6% across the 12-rung ladder (docs/data/), dropping
+ *   measured I/O share runs 40.9%-60.6% across that ladder (bf16 trunk, Kimi K3), dropping
  *   below 50% at 96 GB and above. The "I/O share" line printed at the end of every run
  *   reports it for that run. Going faster still means moving fewer bytes before it means
- *   computing less, which is why docs/TUNING.md is mostly about allocation.
+ *   computing less: see the per-token SSD report this program prints, and docs/GUIDE.md.
  *
  * DECODE STRATEGY
  *   By default each step re-runs the whole prefix rather than carrying state forward.
@@ -209,7 +209,7 @@ static int spec_draft(const int *seq, int T, int cap, int *out)
 }
 
 #ifndef K3_VERSION
-#define K3_VERSION "2.0.0"
+#define K3_VERSION "3.1.0"
 #endif
 
 /* The fraction of available memory a plan is allowed to occupy. The admission check and
@@ -258,7 +258,7 @@ static int k3_physical_cores(void)
 static void usage(FILE *f)
 {
     fprintf(f,
-"k3 " K3_VERSION ", Kimi K3 inference engine\n"
+"k3 " K3_VERSION ", Kimi K3.1 Pro inference engine (kimi-k3.1-pro-in-C, 16 GB build)\n"
 "\n"
 "usage: k3 <model_dir> [options]\n"
 "\n"
@@ -273,7 +273,7 @@ static void usage(FILE *f)
 "                        auto sizes both budgets from this machine's free RAM,\n"
 "                        trunk-first; also spelled --trunk-gb auto\n"
 "  --list-presets        show each preset's split and expected speed\n"
-"  --trunk DIR           packed trunk directory; enables streaming (see scripts/)\n"
+"  --trunk DIR           packed trunk directory (tools/pack_trunk.py + quant_trunk.py)\n"
 "  --trunk-gb X          trunk ring / pinned-layer budget\n"
 "  --trunk-ring N        streaming ring slots (default 2). One slot is the layer being\n"
 "                        computed on, the rest are reads in flight. A third slot lets\n"
@@ -289,7 +289,7 @@ static void usage(FILE *f)
 "  --experts N           run only the N highest-weight of the top-k routed experts per\n"
 "                        layer (K3.1: top-16). Cuts routed-expert reads by N/16, CHANGES\n"
 "                        THE OUTPUT. Default: all (the model as trained). See\n"
-"                        docs/K31_16GB.md for the measured quality cost before using it\n"
+"                        docs/GUIDE.md and tools/cap_agree.py before using it\n"
 "\n"
 "generation:\n"
 "  --gen N               tokens to generate (default 8)\n"
@@ -345,8 +345,8 @@ static void usage(FILE *f)
 "  --version, --help\n"
 "\n"
 "Memory is a dial, not a floor: the same model runs in 8 GB and in 224 GB and produces\n"
-"identical output. Give memory to the trunk before the expert cache, see\n"
-"docs/TUNING.md for why, and scripts/k3-doctor.sh to size this machine.\n");
+"identical output. Give memory to the trunk before the expert cache; for 16 GB use\n"
+"--preset 16gb and see docs/GUIDE.md (tools/budget16.py sizes a layout).\n");
 }
 
 /* ------------------------------------------------------------------- presets ----
@@ -360,8 +360,8 @@ static void usage(FILE *f)
  * measurable, K3's router is trained for flat expert usage, which defeats an LRU.
  *
  * Measured consequence: at a fixed 128 GB budget, trunk-first runs 1.69x faster than
- * cache-first. So every preset fills the trunk before it feeds the cache.
- * docs/PERFORMANCE.md carries the data and the noise floor that bounds it. */
+ * cache-first (measured on Kimi K3, bf16 trunk). So every preset fills the trunk before
+ * it feeds the cache. */
 typedef struct {
     const char *name;
     double trunk_gb, cache_gb;
@@ -372,8 +372,8 @@ typedef struct {
 /* The trunk/cache figures are BUDGETS passed to the two allocators. The description
  * quotes measured peak RSS for the whole process, which is the number that decides
  * whether a machine can run the preset, it includes the safetensors index, the KV
- * cache and scratch, none of which appear in either budget. Measured on the reference
- * machine in docs/PERFORMANCE.md; expect a little variation elsewhere. */
+ * cache and scratch, none of which appear in either budget. Measured on Kimi K3 with a
+ * bf16 trunk; expect variation elsewhere. */
 static const K3Preset K3_PRESETS[] = {
     { "ultra",       2.5,  0.31, 1,
       "~3 GB planned: streamed model tables, one state slot. Slow." },
@@ -407,7 +407,7 @@ static void k3_preset_list(FILE *f)
             "16-32 GB machines: streams embedding + lm_head, minimal expert cache,\n"
             "                              all remaining RAM pins trunk layers.");
     fprintf(f, "\nAll presets stream the trunk, so they need --trunk <packed_dir>.\n"
-               "Run scripts/k3-doctor.sh to see which one this machine fits.\n");
+               "For a 16 GB machine: --preset 16gb (docs/GUIDE.md).\n");
 }
 
 /* PEAK resident set, in bytes. ru_maxrss is kilobytes on Linux and BYTES on Darwin, so
@@ -1144,7 +1144,7 @@ int main(int argc, char **argv)
      * lm_head row, so the plan only has to (1) hold nothing that is NOT read every token,
      * which means streaming the 2.35 GB embedding table one row per token (ultra path),
      * (2) keep the expert cache at the top-k + 1 slots the router needs, since K3's flat
-     * routing gives a small cache no hits (docs/data/memory-ladder.tsv: 0.0% at <= 64 GB),
+     * routing gives a small cache no hits (measured on Kimi K3: 0.0% at <= 64 GB),
      * and (3) pin trunk layers with everything else. lm_head is streamed in chunks by the
      * same path; pinning it instead would save exactly as many bytes as the trunk layers
      * it displaced. Fixed costs reserved: 1.5 GB scratch / index / buffers, the KDA state
@@ -1236,7 +1236,7 @@ int main(int argc, char **argv)
     }
     /* Greedy unless a sampling flag was given. Greedy decoding is what makes output
      * identical across memory budgets, which the test suite depends on, so sampling
-     * is opt-in here exactly as docs/ROADMAP.md says it must be; a chat REPL that
+     * is opt-in here; a chat REPL that
      * silently sampled would be the one path in the engine whose output could not
      * be reproduced. --greedy stays as an explicit override for scripts that set a
      * temperature and then want it ignored. */

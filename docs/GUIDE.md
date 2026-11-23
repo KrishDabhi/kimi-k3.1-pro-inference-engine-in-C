@@ -1,10 +1,10 @@
-# Kimi K3.1 Pro on a 16 GB machine (branch `k31-16gb`)
+# kimi-k3.1-pro-in-C: setup and operation guide
 
-This branch makes the engine run **Kimi K3.1 Pro** on a **16 GB, i7-10700K** machine with **no weight below 2 bits**. On 16 GB the speed is set by one number: the bytes each token reads from SSD. Every change here either cuts those bytes or reads them faster.
+This engine runs **Kimi K3.1 Pro** on a **16 GB, i7-10700K** machine with **no weight below 2 bits**. On 16 GB the speed is set by one number: the bytes each token reads from SSD. Every change here either cuts those bytes or reads them faster.
 
 Everything is verified on tiny models against PyTorch, and against ggml for every quantisation format. **Nothing here has run on the real 2.8 T weights yet.** Section 7 lists what that leaves open.
 
-## 1. What changed, and why
+## 1. What the engine does for 16 GB, and why
 
 | change | files | effect on 16 GB |
 |---|---|---|
@@ -14,7 +14,7 @@ Everything is verified on tiny models against PyTorch, and against ggml for ever
 | **`--experts N`** | `k3_ops.c` (`k3_router`), `k3_run.c` | Runs only the N highest-weight of the top-16 experts. Expert reads × N/16. **Changes the output**; off by default. |
 | **Per-token SSD report** | `k3_run.c` | At startup, from the actual files: GB per token and the time floor at 1 and 2 drives. |
 | **`tools/budget16.py`**, **`tools/cap_agree.py`** | tools | Plan a layout before building it; measure what `--experts N` changes on your own prompts. |
-| DSA, latent KV cache, `--preset 16gb`, expert I/O overlapped with compute | earlier commits | Unchanged. |
+| DSA, latent KV cache, `--preset 16gb`, expert I/O overlapped with compute | `k3_ops.c`, `k3_cfg.h`, `k3_run.c`, `k3_cache.c` | DSA is what makes it K3.1; the latent cache is 67.6 KB per position (8k context: 0.55 GB); reads of experts run on an I/O thread while the shared expert computes. |
 
 ## 2. Seconds per token (arithmetic from `tools/budget16.py`, not measured)
 
@@ -22,7 +22,7 @@ Everything is verified on tiny models against PyTorch, and against ggml for ever
 
 | layout | trunk pinned | GB read per token | 1 drive (3.2 GB/s) | 2 drives RAID0 (6.4 GB/s) |
 |---|---|---|---|---|
-| previous branch state: Q4_0 trunk, IQ1_S experts (below 2-bit floor), bf16 lm_head | 8.3 GB | 34.2 | 10.7 s | 5.3 s |
+| earlier layout: Q4_0 trunk, IQ1_S experts (below the 2-bit floor), bf16 lm_head | 8.3 GB | 34.2 | 10.7 s | 5.3 s |
 | Q4_0 trunk, IQ2_XXS experts, bf16 lm_head | 8.3 GB | 37.2 | 11.6 s | 5.8 s |
 | **Q3_K trunk, IQ2_XXS experts, Q8_0 lm_head** (desktop) | 8.4 GB | 28.7 | 9.0 s | 4.5 s |
 | same, **headless** | 10.6 GB | 26.6 | 8.3 s | **4.2 s** |
@@ -36,6 +36,10 @@ python3 tools/budget16.py --os-gb 1.2 --drives 2            # any row above; see
 ```
 
 - These are SSD floors. CPU work overlaps them: the trunk ring reads layer L+1 while layer L computes, and expert reads run on an I/O thread.
+- Why RAM goes to the trunk and not to an expert cache. These were measured on Kimi K3, which has the same 896-expert, top-16 MoE, by the project this engine is derived from:
+  - **Expert cache:** 0.0% true hits at every budget up to 64 GB, because the router is trained to spread load evenly.
+  - **RAM split:** at 128 GB, giving RAM to the trunk first ran 1.69× faster than giving it to the cache first.
+  - **Trunk quantisation:** on 31 attention tensors, int4 weight-reconstruction error was 17.4% against 0.96% for int8. That is why the trunk is 3.4 bits (Q3_K) with per-16 scales and not plain 2-bit.
 - On 16 GB, **the trunk that does not fit in RAM is the largest single cost**: 12.8 GB of the 26.6. More RAM removes it entirely, and is the only change that does so without changing the output.
 
 ## 3. Drives: where the files go

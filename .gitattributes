@@ -21,6 +21,3 @@ Makefile text eol=lf
 tests/fixtures/**/*.safetensors -text
 tests/fixtures/**/*.bin         -text
 
-# Collapse generated artefacts in pull-request diffs. They stay in the repository and are
-# still versioned; this only stops them dominating the review.
-docs/images/*.png linguist-generated=true

@@ -883,7 +883,7 @@ void k3_moe(float *out, const float *x, const K3MoeW *w, const K3Cfg *c,
                      * here is a benign race at worst; skip it, since the draft is
                      * approximate by construction and the exact model verifies. On the
                      * exact path a miss is the unacceptable silent-corruption case: count
-                     * it in k3_expert_drops so the caller fails the run (see docs/API.md). */
+                     * it in k3_expert_drops so the caller fails the run. */
                     if (w->cache_only) continue;
                     k3_expert_drops++;
                     fprintf(stderr, "EXPERT DROP: layer %d expert %d failed to load; "

@@ -61,3 +61,5 @@ venv/
 !tests/fixtures/
 !tests/fixtures/**
 tools/libk3q3k.so
+k3_run.json
+st_values.json

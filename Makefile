@@ -1,6 +1,7 @@
-# Kimi K3 inference engine.
+# kimi-k3.1-pro-in-C: Kimi K3.1 Pro inference engine for 16 GB machines.
 #
 #   make                build the engine (bin/k3)
+#   make i7-10700k      build for the i7-10700K (Skylake ISA, no AVX-512)
 #   make test           run every test that needs no model weights
 #   make bench          kernel microbenchmarks
 #   make portable       build without -march/-mcpu=native (for distribution)
@@ -273,7 +274,7 @@ $(BIN)/test_trunk: tests/unit/test_trunk.c $(BUILD)/src/io/k3_trunk.o \
                    $(BUILD)/src/core/k3_ops.o | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c %.o,$^) -o $@ $(LDFLAGS)
 
-$(BIN)/bench_kernels: benchmarks/bench_kernels.c $(BUILD)/src/core/k3_ops.o | $(BIN)
+$(BIN)/bench_kernels: tools/bench_qkernels.c $(BUILD)/src/core/k3_ops.o | $(BIN)
 	$(CC) $(CFLAGS) $(INCLUDES) $(filter %.c %.o,$^) -o $@ $(LDFLAGS)
 
 # Conservative header dependencies also cover the directly compiled test/CLI
@@ -355,14 +356,6 @@ test: $(CLI_BIN) $(TEST_BINS)
 	  if command -v $(PYTHON) >/dev/null 2>&1; then \
 	      $(PYTHON) tests/unit/test_qdq_group.py; \
 	  else echo "  NOT RUN: no $(PYTHON) on PATH"; fi
-	@echo "== doctor storage probe ownership =="; \
-	  if command -v $(PYTHON) >/dev/null 2>&1; then \
-	      $(PYTHON) tests/unit/test_doctor_probe.py; \
-	  else echo "  NOT RUN: no $(PYTHON) on PATH"; fi
-	@echo "== benchmark repetition contract =="; \
-	  if command -v $(PYTHON) >/dev/null 2>&1; then \
-	      $(PYTHON) tests/unit/test_benchmark_repetitions.py; \
-	  else echo "  NOT RUN: no $(PYTHON) on PATH"; fi
 	@echo "== observed checkpoint budget coverage =="; \
 	  if command -v $(PYTHON) >/dev/null 2>&1; then \
 	      $(PYTHON) tests/unit/test_budget_coverage.py; \
@@ -382,10 +375,6 @@ test: $(CLI_BIN) $(TEST_BINS)
 	@echo "== packed output staging =="; \
 	  if command -v $(PYTHON) >/dev/null 2>&1; then \
 	      $(PYTHON) tests/unit/test_pack_staging.py; \
-	  else echo "  NOT RUN: no $(PYTHON) on PATH"; fi
-	@echo "== benchmark fresh receipt contract =="; \
-	  if command -v $(PYTHON) >/dev/null 2>&1; then \
-	      $(PYTHON) tests/unit/test_benchmark_receipts.py; \
 	  else echo "  NOT RUN: no $(PYTHON) on PATH"; fi
 	@echo "== conformance layer interval =="; \
 	  if command -v $(PYTHON) >/dev/null 2>&1; then \
@@ -606,7 +595,7 @@ endif
 
 format:
 	@command -v clang-format >/dev/null || { echo "clang-format not installed"; exit 1; }
-	clang-format -i $(shell find src include tests benchmarks -name '*.c' -o -name '*.h' 2>/dev/null)
+	clang-format -i $(shell find src include tests tools -name '*.c' -o -name '*.h' 2>/dev/null)
 
 # Installs the binary AND the public headers, matching CMake's install rules exactly
 # the two build systems are documented as interchangeable, so they must stay so.

@@ -68,7 +68,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "real")) {
         if (!k3_cfg_load_file(&c, fa, 128, path)) return 1;
 
-        /* Every one of these is independently attested in docs/the tech report, so a
+        /* Every one of these is independently attested in the Kimi K3 technical report, so a
          * silent config change shows up here rather than 93 layers later. */
         ck(c.hidden == 7168,        "hidden",         c.hidden, 7168);
         ck(c.n_layers == 93,        "layers",         c.n_layers, 93);
