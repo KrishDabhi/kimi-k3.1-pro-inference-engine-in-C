@@ -174,7 +174,5 @@ OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores OMP_WAIT_POLICY=passive \
 ## Credits and license
 
 Apache-2.0 (see `LICENSE`, `NOTICE`).
-
-- **Engine:** derived from [FareedKhan-dev/kimi-k3-in-c](https://github.com/FareedKhan-dev/kimi-k3-in-c) (Apache-2.0).
 - **ggml code (MIT):** the IQ1_S / IQ2_XXS tables and the Q3_K reference quantiser are copied from ggml.
 - **Weights:** Kimi K3.1 Pro weights are Moonshot AI's, under their own license; none are included.
