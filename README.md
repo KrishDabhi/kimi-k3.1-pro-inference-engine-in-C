@@ -52,8 +52,16 @@ Every kernel quantises activations to int8 per 32 values, sums each block as an 
 ```bash
 git clone https://github.com/krish-dabhi45/kimi-k3.1-pro-in-C.git && cd kimi-k3.1-pro-in-C
 make i7-10700k            # Skylake ISA (AVX2, FMA, F16C); never emits AVX-512
-make test                 # ~5 min, needs python3 + numpy + torch for the end-to-end legs
+make test                 # optional, ~5 min; see "What needs Python" below
 ```
+
+### What needs Python (and what does not)
+
+| Step | Runs | Needs |
+|---|---|---|
+| **Inference** (`bin/k3`) | on your PC, every token | **Nothing but the 430 KB C binary**: links only libc, libm, libgomp (OpenMP). No Python, no PyTorch, no numpy is loaded; all RAM goes to the model plan in `--preset 16gb` |
+| Making the model files (`pack_trunk.py`, `quant_trunk.py`, `iq1s_experts.py`) | once, offline | python3 + numpy (`pack_trunk.py`: standard library only). No PyTorch |
+| `make test` end-to-end legs, `tools/k3_ref.py` | only when testing the engine | PyTorch: it is the independent reference the C output is compared against, on tiny models of a few MB. Without it those legs print `NOT RUN` and the C-only tests still run. CI runs them on GitHub's servers, not on your PC |
 
 Producing the model files: full steps, disk space and drive layout are in [docs/GUIDE.md](docs/GUIDE.md).
 
