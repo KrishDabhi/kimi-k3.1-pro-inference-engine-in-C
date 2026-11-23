@@ -1,3 +1,10 @@
+> **This repository: Kimi K3.1 Pro on a 16 GB i7-10700K, nothing below 2 bits.**
+> Based on [FareedKhan-dev/kimi-k3-in-c](https://github.com/FareedKhan-dev/kimi-k3-in-c) (Apache-2.0) at `b26ee82`, plus 7 commits:
+> K3.1 DSA + latent KV cache, Q8_0 / Q4_0 / **Q3_K** trunk, IQ1_S / **IQ2_XXS** experts, **Q8_0 lm_head**,
+> `--preset 16gb` with expert I/O overlapped with compute, `--experts N`, and an i7-10700K (Skylake ISA) build.
+> **Start with [docs/K31_16GB.md](docs/K31_16GB.md)**: drive layout, producing the files, running, and what is and is not verified.
+> Nothing here has run on the real 2.8 T weights yet; every speed figure in that guide is arithmetic.
+
 <div align="center">
 
 <h1>kimi-k3-in-c</h1>
