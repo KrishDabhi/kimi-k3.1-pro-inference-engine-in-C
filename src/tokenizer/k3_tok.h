@@ -49,7 +49,7 @@
 #include <string.h>
 #include "json.h"
 
-/* tok.h is a header-only library, vendored unmodified (see NOTICE). Every function in it
+/* tok.h is a header-only library, vendored (third_party/, Apache-2.0). Every function in it
  * has file scope, so a translation unit that uses only part of the API draws
  * -Wunused-function for the remainder.
  *

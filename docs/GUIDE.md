@@ -143,35 +143,42 @@ The 1,024 GB array holds IQ2_XXS experts at 69% full. Q2_K experts (894 GB) woul
 
 ## 5. Producing the files
 
-These steps run once, offline, before inference. They need python3 + numpy, not PyTorch.
+Order, with the download sources: [README §4](../README.md#4-download-the-model). These steps run once, before inference. They need python3 + numpy + `huggingface_hub`, not PyTorch.
 
 ```bash
-# 1. trunk: pack the non-expert tensors per layer from the official checkpoint, then Q3_K
-python3 tools/pack_trunk.py  /data/Kimi-K3.1-Pro  /data/k31_trunk_bf16  93
-python3 tools/quant_trunk.py /data/k31_trunk_bf16 /models/k31_trunk_q3k --type q3_k
-#    builds tools/libk3q3k.so on first use (needs cc); Q3_K needs no importance matrix
+# 1. trunk + config + tokenizer + embedding/lm_head from the official repo, by HTTP Range
+#    (only non-expert tensors are transferred: ~114 GB of the 1.56 TB); resumable
+python3 tools/fetch_trunk.py --src https://huggingface.co/moonshotai/Kimi-K3.1-Pro/resolve/main \
+        --trunk-out /models/k31_trunk_bf16 --hf-out /models/k31_hf
+python3 tools/quant_trunk.py /models/k31_trunk_bf16 /models/k31_trunk_q3k --type q3_k   # 23.4 GB
+rm -r /models/k31_trunk_bf16
+#    tools/libk3q3k.so is built on first use (needs cc); Q3_K needs no importance matrix
 
-# 2. experts: a K3.1 GGUF whose routed experts are IQ2_XXS. llama.cpp's IQ2_XXS quantiser
-#    refuses to run without an importance matrix (GGML_ASSERT(quant_weights)), so use a
-#    published imatrix IQ2_XXS K3.1 file, or make one where the model fits:
-#      llama-imatrix  -m k31-q8_0.gguf -f calibration.txt -o k31.imatrix
-#      llama-quantize --imatrix k31.imatrix --tensor-type ffn_gate_exps=iq2_xxs \
-#          --tensor-type ffn_up_exps=iq2_xxs --tensor-type ffn_down_exps=iq2_xxs \
-#          k31-q8_0.gguf k31-iq2xxs.gguf Q8_0
-#    Kimi K3 (not K3.1) GGUFs do not work: different weights.
+# 2. experts: verify a K3.1 GGUF's expert types from its headers (a few MB per shard)
+python3 tools/gguf_types.py https://huggingface.co/<user>/<repo>/resolve/main/<dir>/<file>-00001-of-000NN.gguf
 
-# 3. lay the experts out for the engine (one read per expert) and quantise lm_head to Q8_0.
-#    The GGUF (~715 GB) and the output (702 GB) do not fit on 1 TB together: fetch a few
-#    GGUF shards, convert, delete them, repeat. --keep-going skips layers not in the shards
-#    present yet or already converted; each layer file is written atomically.
-python3 tools/iq1s_experts.py --gguf /scratch/k31-iq2xxs-00001-of-000NN.gguf \
-        --hf /data/Kimi-K3.1-Pro --out /models/k31 --lm-head q8_0 --keep-going
+# 3. download shard by shard and convert (README §4.4 has the loop); lm_head -> Q8_0
+python3 tools/iq1s_experts.py --gguf /models/gguf/<dir>/<file>-00001-of-000NN.gguf \
+        --hf /models/k31_hf --out /models/k31 --lm-head q8_0 --keep-going
 ```
 
-`iq1s_experts.py` copies the GGUF's IQ2_XXS bytes and never re-quantises. It refuses:
-- expert tensors of any other type except IQ1_S;
+**If no published GGUF has all-IQ2_XXS experts.** llama.cpp's IQ2_XXS quantiser refuses to run without an importance matrix (`GGML_ASSERT(quant_weights)`). It has to be made on a machine that holds the model:
+
+```bash
+llama-imatrix  -m k31-q8_0.gguf -f calibration.txt -o k31.imatrix
+llama-quantize --imatrix k31.imatrix --tensor-type ffn_gate_exps=iq2_xxs \
+    --tensor-type ffn_up_exps=iq2_xxs --tensor-type ffn_down_exps=iq2_xxs \
+    k31-q8_0.gguf k31-iq2xxs.gguf Q8_0
+```
+
+Kimi K3 (not K3.1) GGUFs do not work: the weights are different.
+
+**What `iq1s_experts.py` refuses:**
+- expert tensors of any type other than IQ2_XXS / IQ1_S;
 - layers whose gate, up and down types differ;
 - truncated reads.
+
+It writes each layer file atomically (`.part`, then rename). It copies `tiktoken.model` and `tokenizer_config.json` into the model dir for `--chat`.
 
 ## 6. Running
 
@@ -300,7 +307,7 @@ If s/token is the same at `OMP_NUM_THREADS=4` and `=8`, storage is the limit: ke
 
 ## 9. Not verified, not done
 
-- **Real K3.1 Pro weights:** tensor names in a real K3.1 IQ2_XXS GGUF, and `pack_trunk.py` on the K3.1 shard layout.
+- **Real K3.1 Pro weights:** tensor names in a real K3.1 IQ2_XXS GGUF and in the official shards (`fetch_trunk.py` and `pack_trunk.py` are tested on tiny checkpoints only), and range requests against the Hugging Face CDN (tested against a local server).
 - **Quality on the real model:** Q3_K trunk (no imatrix) plus IQ2_XXS experts. On synthetic expert rows, output error was Q3_K 15–17%, IQ2_XXS 33–38%, IQ1_S 48–55%. That shows which format is better, not perplexity.
 - **Timing on the 10700K and these drives:** sections 3 and 8 are arithmetic plus a CPU measurement on a different host.
 - **Not built:**

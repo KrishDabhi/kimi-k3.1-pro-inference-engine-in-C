@@ -256,7 +256,11 @@ def convert(gguf_first, hf_dir, out, lm_head=None, keep_going=False):
         print("  layer %d: %d experts %s, %.2f GB" % (L, nexp, suffix[7:],
               sum(len(i[3]) for i in items) / 1e9), flush=True)
 
-    # model-level tensors from the HF checkpoint
+    # model-level tensors from the HF checkpoint (once: --keep-going reruns skip it)
+    if keep_going and os.path.exists(os.path.join(out, "model-level.safetensors")):
+        print("wrote %s: %d new layer files of experts (%.2f GB); model-level.safetensors "
+              "already present" % (out, done, total / 1e9))
+        return
     found = []
     for st in sorted(glob.glob(os.path.join(hf_dir, "*.safetensors"))):
         for name in MODEL_LEVEL:
@@ -276,6 +280,10 @@ def convert(gguf_first, hf_dir, out, lm_head=None, keep_going=False):
                     t = ("Q8_0", t[1], q)
                 found.append((name, t[0], t[1], t[2]))
     write_safetensors(os.path.join(out, "model-level.safetensors"), found)
+    for fn in ("tiktoken.model", "tokenizer_config.json"):     # so --chat finds them in <out>
+        if os.path.exists(os.path.join(hf_dir, fn)):
+            with open(os.path.join(hf_dir, fn), "rb") as fi, open(os.path.join(out, fn), "wb") as fo:
+                fo.write(fi.read())
     print("wrote %s: %d new layer files of experts (%.2f GB), %d model-level tensors%s"
           % (out, done, total / 1e9, len(found), ", lm_head Q8_0" if lm_head else ""))
 
