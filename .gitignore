@@ -55,9 +55,7 @@ venv/
 # `make test` is this project's correctness gate, and it deliberately runs without model
 # weights, but only if the fixtures are present in the clone. Without these re-includes
 # the rules above silently drop tests/fixtures/{cache,st}/ (synthetic .safetensors
-# shards), expert_trace.bin, and the recorded reference logs. A fresh clone would then
-# build cleanly and fail its own test suite, which is a bad first impression and a
-# confusing one to debug.
+# shards), expert_trace.bin, and the recorded reference logs. 
 !tests/fixtures/
 !tests/fixtures/**
 tools/libk3q3k.so
