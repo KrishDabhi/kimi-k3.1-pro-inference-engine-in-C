@@ -305,7 +305,7 @@ If s/token is the same at `OMP_NUM_THREADS=4` and `=8`, storage is the limit: ke
 - **RAM:** two DIMMs (dual channel). XMP at the DIMMs' rated profile; do not tighten tREFI or tRFC.
 - **NVMe:** a heatsink on every model drive. A Gen3 drive without one reaches 70 °C within minutes of sustained reads, and throttling directly slows tokens. Check `warning_temp_time` and `percentage_used` monthly.
 
-## 9. Not verified, not done
+## 9. Under testing, not done
 
 - **Real K3.1 Pro weights:** tensor names in a real K3.1 IQ2_XXS GGUF and in the official shards (`fetch_trunk.py` and `pack_trunk.py` are tested on tiny checkpoints only), and range requests against the Hugging Face CDN (tested against a local server).
 - **Quality on the real model:** Q3_K trunk (no imatrix) plus IQ2_XXS experts. On synthetic expert rows, output error was Q3_K 15–17%, IQ2_XXS 33–38%, IQ1_S 48–55%. That shows which format is better, not perplexity.
