@@ -5,7 +5,7 @@ A C inference engine that runs **Kimi K3.1 Pro** (2.8 T parameters, ~104 B activ
 > **Status:**
 > - Every format and code path is verified against PyTorch and ggml on tiny models (`make test`).
 > - It is **been under QA on the real K3.1 Pro weights or on an i7-10700K**.
-> - Speeds below are arithmetic for SSD time plus a CPU measurement taken on a 2.1 GHz Xeon.
+> - Speeds below are arithmetic for SSD time plus a CPU measurement taken on a remote server actuall benchmarks are under testing.
 
 ---
 
